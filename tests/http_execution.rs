@@ -2217,3 +2217,209 @@ mod routing {
         assert_eq!(absent, Change::Unchanged);
     }
 }
+
+mod addressing {
+    use super::*;
+    use network_device::{
+        EnsureInterfaceAddress, GetInterfaceAddresses, InterfaceAddress, RemoveInterfaceAddress,
+    };
+
+    fn port() -> InterfaceName {
+        InterfaceName::try_from("Ethernet1/10").unwrap()
+    }
+
+    fn address(text: &str) -> InterfaceAddress {
+        text.parse().unwrap()
+    }
+
+    fn in_vrf(name: &str) -> (u16, String) {
+        (
+            200,
+            json!({"imdata":[{"nwRtVrfMbr":{"attributes":{"tDn":format!("sys/inst-{name}")}}}]})
+                .to_string(),
+        )
+    }
+
+    fn ipv4_addresses(addresses: &[(&str, &str)]) -> (u16, String) {
+        let children: Vec<Value> = addresses
+            .iter()
+            .map(|(addr, kind)| json!({"ipv4Addr":{"attributes":{"addr":addr,"type":kind}}}))
+            .collect();
+        (
+            200,
+            json!({"imdata":[{"ipv4If":{"attributes":{"id":"eth1/10"},"children":children}}]})
+                .to_string(),
+        )
+    }
+
+    fn layer(layer: &str) -> (u16, String) {
+        (
+            200,
+            json!({"imdata":[{"l1PhysIf":{"attributes":{"id":"eth1/10","layer":layer}}}]})
+                .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_new_primary_replaces_the_old_one_in_one_write() {
+        let (url, task) = server(vec![
+            in_vrf("blue"),
+            ipv4_addresses(&[
+                ("192.0.2.1/24", "primary"),
+                ("198.51.100.1/24", "secondary"),
+            ]),
+            layer("Layer3"),
+            success(),
+        ])
+        .await;
+        let change = operation(EnsureInterfaceAddress::new(
+            port(),
+            address("203.0.113.1/24"),
+        ))
+        .run(&client(&url))
+        .await
+        .unwrap();
+        assert_eq!(change, Change::Changed { writes: 1 });
+        let records = task.await.unwrap();
+        assert!(
+            records[1]
+                .head
+                .starts_with("GET /api/mo/sys/ipv4/inst/dom-blue/if-[eth1/10].json")
+        );
+        assert!(
+            records[3]
+                .head
+                .starts_with("POST /api/mo/sys/ipv4/inst/dom-blue.json ")
+        );
+        assert_eq!(
+            records[3].body["ipv4Dom"]["children"][0]["ipv4If"]["children"],
+            json!([
+                {"ipv4Addr":{"attributes":{"addr":"192.0.2.1/24","status":"deleted"}}},
+                {"ipv4Addr":{"attributes":{"addr":"203.0.113.1/24","type":"primary"}}}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_present_address_is_left_alone() {
+        let (url, task) = server(vec![
+            success(),
+            ipv4_addresses(&[("192.0.2.1/24", "primary")]),
+        ])
+        .await;
+        let change = operation(EnsureInterfaceAddress::new(port(), address("192.0.2.1/24")))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Unchanged);
+        let records = task.await.unwrap();
+        assert!(
+            records[1]
+                .head
+                .starts_with("GET /api/mo/sys/ipv4/inst/dom-default/if-[eth1/10].json")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_switch_port_or_a_lone_secondary_is_refused_without_writing() {
+        let (url, task) = server(vec![success(), success(), layer("Layer2")]).await;
+        let error = operation(EnsureInterfaceAddress::new(port(), address("192.0.2.1/24")))
+            .run(&client(&url))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+        assert!(
+            task.await
+                .unwrap()
+                .iter()
+                .all(|record| record.head.starts_with("GET "))
+        );
+
+        let (url, task) = server(vec![success(), success(), layer("Layer3")]).await;
+        let error = operation(EnsureInterfaceAddress::new(
+            port(),
+            address("192.0.2.1/24 secondary"),
+        ))
+        .run(&client(&url))
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+        assert_eq!(error.completed_writes(), 0);
+        assert!(
+            task.await
+                .unwrap()
+                .iter()
+                .all(|record| record.head.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_primary_stays_while_secondaries_remain() {
+        let current = ipv4_addresses(&[
+            ("192.0.2.1/24", "primary"),
+            ("198.51.100.1/24", "secondary"),
+        ]);
+        let (url, _task) = server(vec![success(), current.clone()]).await;
+        let error = operation(RemoveInterfaceAddress::new(
+            port(),
+            "192.0.2.1".parse().unwrap(),
+        ))
+        .run(&client(&url))
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+
+        let (url, task) = server(vec![success(), current, success()]).await;
+        let change = operation(RemoveInterfaceAddress::new(
+            port(),
+            "198.51.100.1".parse().unwrap(),
+        ))
+        .run(&client(&url))
+        .await
+        .unwrap();
+        assert_eq!(change, Change::Changed { writes: 1 });
+        assert_eq!(
+            task.await.unwrap()[2].body["ipv4Dom"]["children"][0]["ipv4If"]["children"][0]["ipv4Addr"]
+                ["attributes"],
+            json!({"addr":"198.51.100.1/24","status":"deleted"})
+        );
+
+        let (url, _task) = server(vec![success(), success()]).await;
+        let absent = operation(RemoveInterfaceAddress::new(
+            port(),
+            "2001:db8::1".parse().unwrap(),
+        ))
+        .run(&client(&url))
+        .await
+        .unwrap();
+        assert_eq!(absent, Change::Unchanged);
+    }
+
+    #[tokio::test]
+    async fn addresses_of_both_families_are_read_from_the_interface_vrf() {
+        let (url, task) = server(vec![
+            in_vrf("blue"),
+            ipv4_addresses(&[("192.0.2.1/24", "primary")]),
+            (
+                200,
+                json!({"imdata":[{"ipv6If":{"attributes":{"id":"eth1/10"},"children":[
+                    {"ipv6Addr":{"attributes":{"addr":"2001:db8::1/64"}}}]}}]})
+                .to_string(),
+            ),
+        ])
+        .await;
+        let addresses = operation(GetInterfaceAddresses::new(port()))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(
+            addresses,
+            [address("192.0.2.1/24"), address("2001:db8::1/64")]
+        );
+        assert!(
+            task.await.unwrap()[2]
+                .head
+                .starts_with("GET /api/mo/sys/ipv6/inst/dom-blue/if-[eth1/10].json")
+        );
+    }
+}

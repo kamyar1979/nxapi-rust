@@ -161,7 +161,7 @@ impl ObservedVrf {
     }
 }
 
-fn children(object: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn children(object: &Value) -> impl Iterator<Item = &Value> {
     object
         .get("children")
         .and_then(Value::as_array)
@@ -169,7 +169,7 @@ fn children(object: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
-fn attribute<'a>(object: &'a Value, name: &str) -> Option<&'a str> {
+pub(crate) fn attribute<'a>(object: &'a Value, name: &str) -> Option<&'a str> {
     object.pointer(&format!("/attributes/{name}"))?.as_str()
 }
 
@@ -388,7 +388,10 @@ impl Client {
         Ok(!complete_class_items(&body, "missing VRF membership data")?.is_empty())
     }
 
-    async fn interface_table(&self, interface: &EthernetInterface) -> Result<String, Error> {
+    pub(crate) async fn interface_table(
+        &self,
+        interface: &EthernetInterface,
+    ) -> Result<String, Error> {
         let body = self
             .request(Method::GET, &membership_path(interface), None, true)
             .await?;

@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 
 mod access;
+mod addressing;
 mod client;
 mod connector;
 mod dme;
