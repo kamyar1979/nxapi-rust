@@ -8,8 +8,9 @@
 //! reads first and writes only what differs.
 //!
 //! Access lists and access-list-scoped attachment are described in
-//! `access.rs`. Interface descriptions and static routes are not implemented
-//! yet and answer [`network_device::ErrorKind::Unsupported`].
+//! `access.rs`, VRFs and static routes in `routing.rs`. Interface
+//! descriptions are not implemented yet and answer
+//! [`network_device::ErrorKind::Unsupported`].
 
 #![allow(clippy::manual_async_fn)]
 
@@ -22,11 +23,10 @@ use crate::{
 use network_device::{
     AccessList, AdministrativeState, AttachBandwidthPolicy, BandwidthLimit, BandwidthLimits,
     BandwidthPolicy, BitsPerSecond, BurstBytes, Change, DetachBandwidthPolicy, DeviceError,
-    EnsureAccessList, EnsureBandwidthPolicy, EnsureStaticRoute, ErrorKind, Execute, GetAccessList,
-    GetBandwidthPolicy, GetInterfacePolicies, GetInterfaceState, InterfacePolicies,
-    PolicyAttachment, PolicyName, PolicyScope, RemoveAccessList, RemoveBandwidthPolicy,
-    RemoveInterfaceBandwidthLimit, RemoveStaticRoute, SetInterfaceBandwidthLimit,
-    SetInterfaceDescription, SetInterfaceState, Unsupported,
+    EnsureAccessList, EnsureBandwidthPolicy, ErrorKind, Execute, GetAccessList, GetBandwidthPolicy,
+    GetInterfacePolicies, GetInterfaceState, InterfacePolicies, PolicyAttachment, PolicyName,
+    PolicyScope, RemoveAccessList, RemoveBandwidthPolicy, RemoveInterfaceBandwidthLimit,
+    SetInterfaceBandwidthLimit, SetInterfaceDescription, SetInterfaceState, Unsupported,
 };
 use std::future::Future;
 
@@ -75,7 +75,7 @@ fn limit_of(policer: Policer) -> BandwidthLimit {
 }
 
 /// Wraps a failure after `writes` acknowledged writes.
-fn after(writes: usize, source: Error) -> DriverError {
+pub(crate) fn after(writes: usize, source: Error) -> DriverError {
     DriverError::Apply(ApplyError {
         requests_completed: writes,
         source,
@@ -83,7 +83,7 @@ fn after(writes: usize, source: Error) -> DriverError {
 }
 
 /// Wraps an `(acknowledged writes, error)` failure.
-fn partial((writes, source): (usize, Error)) -> DriverError {
+pub(crate) fn partial((writes, source): (usize, Error)) -> DriverError {
     after(writes, source)
 }
 
@@ -598,8 +598,6 @@ macro_rules! unsupported_operation {
 }
 
 unsupported_operation!(SetInterfaceDescription, "set_interface_description");
-unsupported_operation!(EnsureStaticRoute, "ensure_static_route");
-unsupported_operation!(RemoveStaticRoute, "remove_static_route");
 
 #[cfg(test)]
 mod tests {

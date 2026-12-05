@@ -15,6 +15,7 @@ pub mod ipqos;
 mod neutral;
 mod operation;
 pub mod policy;
+mod routing;
 mod session;
 pub use policy::{BandwidthPolicy, InvalidPolicyName, PolicyName};
 

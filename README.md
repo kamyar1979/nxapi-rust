@@ -34,10 +34,13 @@ can select at run time. The neutral operations map onto the switch like this:
 | `RemoveBandwidthPolicy` | Both maps removed; refused while attached |
 | `AttachBandwidthPolicy` / `DetachBandwidthPolicy`, interface scope | `P-in`/`P-out` attached to (detached from) the interface; another policy already attached is refused |
 | `SetInterfaceBandwidthLimit` / `RemoveInterfaceBandwidthLimit` | The per-interface throttle (`<prefix>-<interface>-in`/`-out`) |
-| `GetInterfaceState`, `GetBandwidthPolicy`, `GetInterfacePolicies`, `GetAccessList` | Read back from the DME |
+| `GetInterfaceState`, `GetBandwidthPolicy`, `GetInterfacePolicies`, `GetAccessList`, `GetVrf` | Read back from the DME |
 | `EnsureAccessList` / `RemoveAccessList` (list `N`) | One ACL `N` per address family it uses, plus class map `N` when attached; written in one request per family, only when it differs. Removal refuses while a policy map uses `N` |
 | `AttachBandwidthPolicy` / `DetachBandwidthPolicy`, access-list scope `N` | Class `N`, policed at `P`'s rate, in the policy map `P-<interface>-in`/`-out`, which is attached to the interface; the map holds one class per list and is removed with its last class. Ensuring `P` keeps these rates in sync |
-| `SetInterfaceDescription`, static routes | Not implemented yet: `ErrorKind::Unsupported` |
+| `EnsureVrf` / `RemoveVrf` (VRF `V`) | `l3Inst` `sys/inst-V` with `rtctrlDom` (route distinguisher) and, per address family, `rtctrlDomAf`/`rtctrlAfCtrl` holding the same import and export `rtctrlRttEntry` route targets; one request, only when it differs, deleting families and targets no longer wanted. The `default` and `management` VRFs are refused; removal is refused while an interface is a member (`nwRtVrfMbr`) |
+| `SetInterfaceVrf` | The interface's `nwRtVrfMbr` relation (`vrf member`), to `sys/inst-V` or `sys/inst-default`; a named VRF must exist. NX-OS removes the interface's layer-3 addresses when it changes VRF |
+| `EnsureStaticRoute` / `RemoveStaticRoute` | `ipv4Nexthop`/`ipv6Nexthop` (address next hop, or `null0` for discard) with `pref` and `tag` under the prefix's `ipv4Route`/`ipv6Route` in the VRF's domain (`default` for the global table); a route in a VRF needs the VRF. Removing the last next hop of a prefix removes the prefix |
+| `SetInterfaceDescription` | Not implemented yet: `ErrorKind::Unsupported` |
 
 A neutral policy name must leave room for the `-in`/`-out` suffix within the
 39 characters NX-OS allows. Every write reads first and writes only what

@@ -1981,3 +1981,239 @@ async fn interface_maps_read_back_as_access_list_attachments() {
     );
     assert!(observed.bandwidth_limit.is_none());
 }
+
+mod routing {
+    use super::*;
+    use network_device::{
+        AddressFamily, EnsureStaticRoute, EnsureVrf, GetVrf, NextHop, RemoveStaticRoute, RemoveVrf,
+        SetInterfaceVrf, StaticRoute, StaticRouteKey, Vrf, VrfMembership, VrfName,
+    };
+
+    fn blue() -> VrfName {
+        VrfName::new("blue").unwrap()
+    }
+
+    fn vrf() -> Vrf {
+        Vrf::new(blue(), [AddressFamily::Ipv4])
+            .unwrap()
+            .route_distinguisher("65000:1".parse().unwrap())
+            .import_targets(["65000:1".parse().unwrap()])
+            .export_targets(["65000:1".parse().unwrap()])
+    }
+
+    fn vrf_on_switch() -> (u16, String) {
+        (
+            200,
+            json!({"imdata":[{"l3Inst":{"attributes":{"name":"blue"},"children":[
+                {"rtctrlDom":{"attributes":{"name":"blue","rd":"rd:as2-nn4:65000:1"},"children":[
+                    {"rtctrlDomAf":{"attributes":{"type":"ipv4-ucast"},"children":[
+                        {"rtctrlAfCtrl":{"attributes":{"type":"ipv4-ucast"},"children":[
+                            {"rtctrlRttP":{"attributes":{"type":"import"},"children":[
+                                {"rtctrlRttEntry":{"attributes":{"rtt":"route-target:as2-nn4:65000:1"}}}]}},
+                            {"rtctrlRttP":{"attributes":{"type":"export"},"children":[
+                                {"rtctrlRttEntry":{"attributes":{"rtt":"route-target:as2-nn4:65000:1"}}}]}}
+                        ]}}
+                    ]}}
+                ]}}
+            ]}}]})
+            .to_string(),
+        )
+    }
+
+    fn route() -> StaticRoute {
+        StaticRoute::new(
+            "10.20.0.0/16".parse().unwrap(),
+            NextHop::Address("192.0.2.1".parse().unwrap()),
+        )
+        .unwrap()
+        .in_vrf(blue())
+    }
+
+    const NEXT_HOP: &str = "/api/mo/sys/ipv4/inst/dom-blue/rt-[10.20.0.0/16]/nh-[unspecified]-addr-[192.0.2.1/32]-vrf-[blue].json";
+
+    fn next_hop_on_switch(pref: &str) -> (u16, String) {
+        (
+            200,
+            json!({"imdata":[{"ipv4Nexthop":{"attributes":{
+                "nhIf":"unspecified","nhAddr":"192.0.2.1/32","nhVrf":"blue","pref":pref,"tag":"0"}}}]})
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_new_vrf_is_written_once_and_then_left_alone() {
+        let (url, task) = server(vec![success(), success(), vrf_on_switch()]).await;
+        let switch = client(&url);
+
+        let first = operation(EnsureVrf::new(vrf())).run(&switch).await.unwrap();
+        let again = operation(EnsureVrf::new(vrf())).run(&switch).await.unwrap();
+
+        assert_eq!(first, Change::Changed { writes: 1 });
+        assert_eq!(again, Change::Unchanged);
+        let records = task.await.unwrap();
+        assert!(
+            records[0]
+                .head
+                .starts_with("GET /api/mo/sys/inst-blue.json?rsp-subtree=full ")
+        );
+        assert!(
+            records[1]
+                .head
+                .starts_with("POST /api/mo/sys/inst-blue.json ")
+        );
+        assert_eq!(
+            records[1].body["l3Inst"]["children"][0]["rtctrlDom"]["attributes"]["rd"],
+            "rd:as2-nn4:65000:1"
+        );
+        let read = operation(GetVrf::new(blue()));
+        let (url, _task) = server(vec![vrf_on_switch()]).await;
+        assert_eq!(read.run(&client(&url)).await.unwrap(), Some(vrf()));
+    }
+
+    #[tokio::test]
+    async fn the_device_vrfs_are_never_touched() {
+        let client = client("http://127.0.0.1:1");
+        for name in ["default", "management"] {
+            let error = operation(RemoveVrf::new(VrfName::new(name).unwrap()))
+                .run(&client)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vrf_with_members_is_not_removed() {
+        let members = json!({"totalCount":"1","imdata":[
+            {"nwRtVrfMbr":{"attributes":{"tDn":"sys/inst-blue"}}}]})
+        .to_string();
+        let (url, task) = server(vec![
+            (
+                200,
+                json!({"imdata":[{"l3Inst":{"attributes":{"name":"blue"}}}]}).to_string(),
+            ),
+            (200, members),
+        ])
+        .await;
+        let error = operation(RemoveVrf::new(blue()))
+            .run(&client(&url))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+        assert_eq!(error.completed_writes(), 0);
+        let records = task.await.unwrap();
+        assert!(records.iter().all(|record| record.head.starts_with("GET ")));
+        assert!(records[1].head.contains("/api/class/nwRtVrfMbr.json"));
+    }
+
+    #[tokio::test]
+    async fn an_interface_joins_an_existing_vrf() {
+        let (url, task) = server(vec![
+            success(),
+            (
+                200,
+                json!({"imdata":[{"l3Inst":{"attributes":{"name":"blue"}}}]}).to_string(),
+            ),
+            success(),
+        ])
+        .await;
+        let change = operation(SetInterfaceVrf::new(
+            InterfaceName::try_from("Ethernet1/10").unwrap(),
+            VrfMembership::Vrf(blue()),
+        ))
+        .run(&client(&url))
+        .await
+        .unwrap();
+        assert_eq!(change, Change::Changed { writes: 1 });
+        let records = task.await.unwrap();
+        assert!(
+            records[0]
+                .head
+                .starts_with("GET /api/mo/sys/intf/phys-[eth1/10]/rtvrfMbr.json ")
+        );
+        assert_eq!(
+            records[2].body["l1PhysIf"]["children"][0]["nwRtVrfMbr"]["attributes"]["tDn"],
+            "sys/inst-blue"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_route_needs_its_vrf_and_converges_on_distance() {
+        let (url, task) = server(vec![success(), success()]).await;
+        let error = operation(EnsureStaticRoute::new(route()))
+            .run(&client(&url))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+        assert!(
+            task.await.unwrap()[0]
+                .head
+                .starts_with(&format!("GET {NEXT_HOP} "))
+        );
+
+        let (url, task) = server(vec![next_hop_on_switch("1")]).await;
+        let change = operation(EnsureStaticRoute::new(route()))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Unchanged);
+        assert_eq!(task.await.unwrap().len(), 1);
+
+        let (url, task) = server(vec![
+            next_hop_on_switch("5"),
+            (
+                200,
+                json!({"imdata":[{"l3Inst":{"attributes":{"name":"blue"}}}]}).to_string(),
+            ),
+            success(),
+        ])
+        .await;
+        let change = operation(EnsureStaticRoute::new(route()))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Changed { writes: 1 });
+        let records = task.await.unwrap();
+        let next_hop = &records[2].body["ipv4Route"]["children"][0]["ipv4Nexthop"]["attributes"];
+        assert_eq!(next_hop["pref"], "1");
+        assert_eq!(next_hop["nhVrf"], "blue");
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_next_hop_removes_the_prefix() {
+        let (url, task) = server(vec![
+            next_hop_on_switch("1"),
+            success(),
+            success(),
+            success(),
+        ])
+        .await;
+        let key: StaticRouteKey = route().key().clone();
+        let change = operation(RemoveStaticRoute::new(key))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Changed { writes: 2 });
+        let records = task.await.unwrap();
+        assert_eq!(
+            records[1].body["ipv4Route"]["children"][0]["ipv4Nexthop"]["attributes"]["status"],
+            "deleted"
+        );
+        assert!(
+            records[3]
+                .head
+                .starts_with("POST /api/mo/sys/ipv4/inst/dom-blue.json ")
+        );
+        assert_eq!(
+            records[3].body["ipv4Dom"]["children"][0]["ipv4Route"]["attributes"]["status"],
+            "deleted"
+        );
+
+        let (url, _) = server(vec![success()]).await;
+        let absent = operation(RemoveStaticRoute::new(route().key().clone()))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(absent, Change::Unchanged);
+    }
+}
