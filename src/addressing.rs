@@ -161,33 +161,6 @@ impl Client {
         addresses.sort();
         Ok(addresses)
     }
-
-    /// Refuses a switch port: an address needs a routed interface.
-    async fn require_routed(&self, interface: &EthernetInterface) -> Result<(), Error> {
-        let body = self
-            .request(
-                Method::GET,
-                &crate::dme::interface_path(interface),
-                None,
-                true,
-            )
-            .await?;
-        let items = body["imdata"]
-            .as_array()
-            .ok_or(Error::Response("missing interface data"))?;
-        let [item] = items.as_slice() else {
-            return Err(Error::Configuration("interface does not exist"));
-        };
-        match item
-            .get("l1PhysIf")
-            .and_then(|object| attribute(object, "layer"))
-        {
-            Some("Layer2") => Err(Error::Configuration(
-                "interface is a switch port; make it routed before addressing it",
-            )),
-            _ => Ok(()),
-        }
-    }
 }
 
 impl Execute<EnsureInterfaceAddress> for Client {

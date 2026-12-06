@@ -13,11 +13,13 @@ mod connector;
 mod dme;
 pub mod enforcement;
 pub mod ipqos;
+mod layer;
 mod neutral;
 mod operation;
 pub mod policy;
 mod routing;
 mod session;
+mod switching;
 pub use policy::{BandwidthPolicy, InvalidPolicyName, PolicyName};
 
 pub use client::{

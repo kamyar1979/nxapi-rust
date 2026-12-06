@@ -2423,3 +2423,306 @@ mod addressing {
         );
     }
 }
+
+mod layer {
+    use super::*;
+    use network_device::{GetInterfaceLayer, InterfaceLayer, SetInterfaceLayer};
+
+    fn port() -> InterfaceName {
+        InterfaceName::try_from("Ethernet1/10").unwrap()
+    }
+
+    fn physical(layer: &str, flags: &str) -> (u16, String) {
+        (
+            200,
+            json!({"imdata":[{"l1PhysIf":{"attributes":{
+                "id":"eth1/10","layer":layer,"userCfgdFlags":flags}}}]})
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_switch_port_is_made_routed_keeping_its_other_flags() {
+        let (url, task) = server(vec![physical("Layer2", "admin_state"), success()]).await;
+        let change = operation(SetInterfaceLayer::new(port(), InterfaceLayer::Routed))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Changed { writes: 1 });
+        let records = task.await.unwrap();
+        assert!(
+            records[1]
+                .head
+                .starts_with("POST /api/mo/sys/intf/phys-[eth1/10].json ")
+        );
+        assert_eq!(
+            records[1].body,
+            json!({"l1PhysIf":{"attributes":{
+                "id":"eth1/10","layer":"Layer3","userCfgdFlags":"admin_state,admin_layer"}}})
+        );
+    }
+
+    #[tokio::test]
+    async fn the_current_layer_is_read_and_left_alone() {
+        let (url, task) = server(vec![
+            physical("Layer3", ""),
+            physical("Layer3", "admin_layer"),
+        ])
+        .await;
+        let driver = client(&url);
+        let change = operation(SetInterfaceLayer::new(port(), InterfaceLayer::Routed))
+            .run(&driver)
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Unchanged);
+        let layer = operation(GetInterfaceLayer::new(port()))
+            .run(&driver)
+            .await
+            .unwrap();
+        assert_eq!(layer, InterfaceLayer::Routed);
+        assert!(
+            task.await
+                .unwrap()
+                .iter()
+                .all(|record| record.head.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_routed_port_with_layer_3_configuration_stays_routed() {
+        let in_vrf = (
+            200,
+            json!({"imdata":[{"nwRtVrfMbr":{"attributes":{"tDn":"sys/inst-blue"}}}]}).to_string(),
+        );
+        let (url, task) = server(vec![physical("Layer3", ""), in_vrf]).await;
+        let error = operation(SetInterfaceLayer::new(port(), InterfaceLayer::Switched))
+            .run(&client(&url))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+        task.await.unwrap();
+
+        let addressed = (
+            200,
+            json!({"imdata":[{"ipv4If":{"attributes":{"id":"eth1/10"},"children":[
+                {"ipv4Addr":{"attributes":{"addr":"192.0.2.1/24","type":"primary"}}}]}}]})
+            .to_string(),
+        );
+        let (url, task) = server(vec![
+            physical("Layer3", ""),
+            success(),
+            success(),
+            addressed,
+            success(),
+        ])
+        .await;
+        let error = operation(SetInterfaceLayer::new(port(), InterfaceLayer::Switched))
+            .run(&client(&url))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+        assert!(
+            task.await
+                .unwrap()
+                .iter()
+                .all(|record| record.head.starts_with("GET "))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bare_routed_port_becomes_a_switch_port() {
+        let (url, task) = server(vec![
+            physical("Layer3", "admin_layer"),
+            success(),
+            success(),
+            success(),
+            success(),
+            success(),
+        ])
+        .await;
+        let change = operation(SetInterfaceLayer::new(port(), InterfaceLayer::Switched))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Changed { writes: 1 });
+        let records = task.await.unwrap();
+        assert_eq!(
+            records[5].body,
+            json!({"l1PhysIf":{"attributes":{
+                "id":"eth1/10","layer":"Layer2","userCfgdFlags":"admin_layer"}}})
+        );
+    }
+}
+
+mod switching {
+    use super::*;
+    use network_device::{
+        EnsureVlan, GetSwitchPort, RemoveVlan, SetSwitchPort, SwitchPortMode, Vlan, VlanId,
+        VlanName,
+    };
+
+    fn port() -> InterfaceName {
+        InterfaceName::try_from("Ethernet1/10").unwrap()
+    }
+
+    fn id(value: u16) -> VlanId {
+        VlanId::new(value).unwrap()
+    }
+
+    fn vlan(encap: &str, name: &str) -> (u16, String) {
+        (
+            200,
+            json!({"imdata":[{"l2BD":{"attributes":{"fabEncap":encap,"name":name}}}]}).to_string(),
+        )
+    }
+
+    fn physical(attributes: Value) -> (u16, String) {
+        (
+            200,
+            json!({"imdata":[{"l1PhysIf":{"attributes":attributes}}]}).to_string(),
+        )
+    }
+
+    fn only_reads(records: &[Recorded]) -> bool {
+        records.iter().all(|record| record.head.starts_with("GET "))
+    }
+
+    #[tokio::test]
+    async fn a_vlan_is_created_once_with_its_name() {
+        let (url, task) = server(vec![success(), success(), vlan("vlan-10", "customer-a")]).await;
+        let driver = client(&url);
+        let wanted = Vlan::new(id(10)).named(VlanName::new("customer-a").unwrap());
+        let change = operation(EnsureVlan::new(wanted.clone()))
+            .run(&driver)
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Changed { writes: 1 });
+        let again = operation(EnsureVlan::new(wanted))
+            .run(&driver)
+            .await
+            .unwrap();
+        assert_eq!(again, Change::Unchanged);
+        let records = task.await.unwrap();
+        assert!(
+            records[0]
+                .head
+                .starts_with("GET /api/mo/sys/bd/bd-[vlan-10].json")
+        );
+        assert!(records[1].head.starts_with("POST /api/mo/sys/bd.json "));
+        assert_eq!(
+            records[1].body,
+            json!({"bdEntity":{"children":[{"l2BD":{"attributes":{
+                "fabEncap":"vlan-10","name":"customer-a"}}}]}})
+        );
+    }
+
+    #[tokio::test]
+    async fn removal_converges_and_spares_the_default_vlan() {
+        let (url, task) = server(vec![success(), vlan("vlan-20", "VLAN0020"), success()]).await;
+        let driver = client(&url);
+        let error = operation(RemoveVlan::new(VlanId::DEFAULT))
+            .run(&driver)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+        let missing = operation(RemoveVlan::new(id(20)))
+            .run(&driver)
+            .await
+            .unwrap();
+        assert_eq!(missing, Change::Unchanged);
+        let removed = operation(RemoveVlan::new(id(20)))
+            .run(&driver)
+            .await
+            .unwrap();
+        assert_eq!(removed, Change::Changed { writes: 1 });
+        let records = task.await.unwrap();
+        assert_eq!(
+            records[2].body,
+            json!({"bdEntity":{"children":[{"l2BD":{"attributes":{
+                "fabEncap":"vlan-20","status":"deleted"}}}]}})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_switch_port_becomes_an_access_port_in_an_existing_vlan() {
+        let (url, task) = server(vec![
+            physical(json!({"id":"eth1/10","layer":"Layer2","mode":"trunk",
+                "nativeVlan":"vlan-1","trunkVlans":"1-4094"})),
+            vlan("vlan-10", "VLAN0010"),
+            success(),
+        ])
+        .await;
+        let change = operation(SetSwitchPort::new(
+            port(),
+            SwitchPortMode::Access { vlan: id(10) },
+        ))
+        .run(&client(&url))
+        .await
+        .unwrap();
+        assert_eq!(change, Change::Changed { writes: 1 });
+        let records = task.await.unwrap();
+        assert!(
+            records[2]
+                .head
+                .starts_with("POST /api/mo/sys/intf/phys-[eth1/10].json ")
+        );
+        assert_eq!(
+            records[2].body,
+            json!({"l1PhysIf":{"attributes":{"id":"eth1/10","mode":"access","accessVlan":"vlan-10"}}})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_routed_port_or_a_missing_vlan_is_refused_without_writing() {
+        let (url, task) = server(vec![physical(json!({"id":"eth1/10","layer":"Layer3"}))]).await;
+        let error = operation(SetSwitchPort::new(
+            port(),
+            SwitchPortMode::Access { vlan: id(10) },
+        ))
+        .run(&client(&url))
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+        assert!(only_reads(&task.await.unwrap()));
+
+        let (url, task) = server(vec![
+            physical(
+                json!({"id":"eth1/10","layer":"Layer2","mode":"access","accessVlan":"vlan-1"}),
+            ),
+            success(),
+        ])
+        .await;
+        let error = operation(SetSwitchPort::new(
+            port(),
+            SwitchPortMode::Access { vlan: id(10) },
+        ))
+        .run(&client(&url))
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+        assert!(only_reads(&task.await.unwrap()));
+    }
+
+    #[tokio::test]
+    async fn trunk_settings_are_read_and_left_alone_when_they_match() {
+        let trunk = json!({"id":"eth1/10","layer":"Layer2","mode":"trunk",
+            "nativeVlan":"vlan-1","trunkVlans":"10-12,30"});
+        let (url, task) = server(vec![physical(trunk.clone()), physical(trunk)]).await;
+        let driver = client(&url);
+        let mode = operation(GetSwitchPort::new(port()))
+            .run(&driver)
+            .await
+            .unwrap();
+        let expected = SwitchPortMode::Trunk {
+            native: VlanId::DEFAULT,
+            allowed: "10-12,30".parse().unwrap(),
+        };
+        assert_eq!(mode, expected);
+        let change = operation(SetSwitchPort::new(port(), expected))
+            .run(&driver)
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Unchanged);
+        assert!(only_reads(&task.await.unwrap()));
+    }
+}

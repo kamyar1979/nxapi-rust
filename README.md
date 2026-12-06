@@ -17,8 +17,8 @@ builder configures transport and policy options individually.
 
 ```toml
 [dependencies]
-network-device = "0.5.0"
-nxapi = "0.9.0"
+network-device = "0.9.0"
+nxapi = "0.12.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -34,12 +34,15 @@ can select at run time. The neutral operations map onto the switch like this:
 | `RemoveBandwidthPolicy` | Both maps removed; refused while attached |
 | `AttachBandwidthPolicy` / `DetachBandwidthPolicy`, interface scope | `P-in`/`P-out` attached to (detached from) the interface; another policy already attached is refused |
 | `SetInterfaceBandwidthLimit` / `RemoveInterfaceBandwidthLimit` | The per-interface throttle (`<prefix>-<interface>-in`/`-out`) |
-| `GetInterfaceState`, `GetBandwidthPolicy`, `GetInterfacePolicies`, `GetAccessList`, `GetVrf`, `GetInterfaceAddresses` | Read back from the DME |
+| `GetInterfaceState`, `GetBandwidthPolicy`, `GetInterfacePolicies`, `GetAccessList`, `GetVrf`, `GetInterfaceAddresses`, `GetInterfaceLayer`, `GetVlan`, `GetSwitchPort` | Read back from the DME |
 | `EnsureAccessList` / `RemoveAccessList` (list `N`) | One ACL `N` per address family it uses, plus class map `N` when attached; written in one request per family, only when it differs. Removal refuses while a policy map uses `N` |
 | `AttachBandwidthPolicy` / `DetachBandwidthPolicy`, access-list scope `N` | Class `N`, policed at `P`'s rate, in the policy map `P-<interface>-in`/`-out`, which is attached to the interface; the map holds one class per list and is removed with its last class. Ensuring `P` keeps these rates in sync |
 | `EnsureVrf` / `RemoveVrf` (VRF `V`) | `l3Inst` `sys/inst-V` with `rtctrlDom` (route distinguisher) and, per address family, `rtctrlDomAf`/`rtctrlAfCtrl` holding the same import and export `rtctrlRttEntry` route targets; one request, only when it differs, deleting families and targets no longer wanted. The `default` and `management` VRFs are refused; removal is refused while an interface is a member (`nwRtVrfMbr`) |
 | `SetInterfaceVrf` | The interface's `nwRtVrfMbr` relation (`vrf member`), to `sys/inst-V` or `sys/inst-default`; a named VRF must exist. NX-OS removes the interface's layer-3 addresses when it changes VRF |
 | `EnsureInterfaceAddress` / `RemoveInterfaceAddress` | `ipv4Addr` (`type` `primary` or `secondary`) / `ipv6Addr` keyed by `addr` under the interface's `ipv4If`/`ipv6If` in the domain of the VRF it is a member of; one request, only when it differs. A new primary deletes the old primary in the same request, and a changed prefix length replaces the address. A switch port (`layer` `Layer2`), a secondary without a primary, and removing the primary while secondaries remain are refused without writing |
+| `SetInterfaceLayer` | `l1PhysIf` `layer` (`Layer3` routed, `Layer2` switched) with the `admin_layer` flag added to `userCfgdFlags`; one request, only when it differs. Making a port switched is refused while it holds addresses or belongs to a VRF other than `default` |
+| `EnsureVlan` / `RemoveVlan` | `l2BD` keyed by `fabEncap` (`vlan-10`) under `sys/bd`; an unnamed VLAN carries the NX-OS default name (`VLAN0010`). VLANs 3968 to 4094 (reserved) and removing VLAN 1 are refused |
+| `SetSwitchPort` | `l1PhysIf` `mode` `access` with `accessVlan`, or `trunk` with `nativeVlan` and `trunkVlans` ranges; only when it differs. A routed port and an access VLAN the switch does not define are refused without writing |
 | `EnsureStaticRoute` / `RemoveStaticRoute` | `ipv4Nexthop`/`ipv6Nexthop` (address next hop, or `null0` for discard) with `pref` and `tag` under the prefix's `ipv4Route`/`ipv6Route` in the VRF's domain (`default` for the global table); a route in a VRF needs the VRF. Removing the last next hop of a prefix removes the prefix |
 | `SetInterfaceDescription` | Not implemented yet: `ErrorKind::Unsupported` |
 
