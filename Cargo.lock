@@ -570,13 +570,13 @@ dependencies = [
 
 [[package]]
 name = "network-device"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cb812886539e0f6b7804ebbddb9f5a0db12650305f2d105097e1fb965855cb2"
+checksum = "5a37fc6fd27befa10863a4dcb70c4583e6217447ac07f6a0ab756a338b8df8cd"
 
 [[package]]
 name = "nxapi"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "async-trait",
  "network-device",

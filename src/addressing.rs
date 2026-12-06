@@ -19,7 +19,7 @@ use crate::routing::{attribute, children};
 use crate::{Client, DriverError, Error, EthernetInterface};
 use network_device::{
     Change, EnsureInterfaceAddress, Execute, GetInterfaceAddresses, InterfaceAddress, IpPrefix,
-    RemoveInterfaceAddress,
+    RemoveInterfaceAddress, SetInterfaceAddresses,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -261,6 +261,86 @@ impl Execute<RemoveInterfaceAddress> for Client {
     }
 }
 
+/// The changes turning `current` into exactly `wanted`, for one family:
+/// deletions of keys no longer wanted, then the wanted addresses that differ.
+fn exact_changes(current: &[InterfaceAddress], wanted: &[InterfaceAddress]) -> Vec<Value> {
+    let mut changes: Vec<Value> = current
+        .iter()
+        .filter(|present| !wanted.iter().any(|address| key(*address) == key(**present)))
+        .map(|present| json!({"addr":key(*present),"status":"deleted"}))
+        .collect();
+    let mut additions: Vec<InterfaceAddress> = wanted
+        .iter()
+        .filter(|address| !current.contains(address))
+        .copied()
+        .collect();
+    // The primary first: a secondary IPv4 address needs one.
+    additions.sort_by_key(|address| address.is_secondary());
+    changes.extend(additions.into_iter().map(address_attributes));
+    changes
+}
+
+impl Execute<SetInterfaceAddresses> for Client {
+    type Output = Change;
+
+    fn execute<'a>(
+        &'a self,
+        operation: SetInterfaceAddresses,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + Send + 'a {
+        async move {
+            let interface = parse_interface(&operation.interface)?;
+            let ipv4 = self
+                .address_location(&interface, IPV4)
+                .await
+                .map_err(DriverError::Request)?;
+            let ipv6 = Location {
+                family: IPV6,
+                vrf: ipv4.vrf.clone(),
+                interface: ipv4.interface.clone(),
+            };
+            let mut requests = Vec::new();
+            for location in [ipv4, ipv6] {
+                let current = self
+                    .read_addresses(&location)
+                    .await
+                    .map_err(DriverError::Request)?;
+                let wanted: Vec<InterfaceAddress> = operation
+                    .addresses
+                    .iter()
+                    .filter(|address| {
+                        address.address().is_ipv4() == (location.family.entity == "ipv4")
+                    })
+                    .collect();
+                let changes = exact_changes(&current, &wanted);
+                if !changes.is_empty() {
+                    requests.push((location, changes));
+                }
+            }
+            if requests.is_empty() {
+                return Ok(Change::Unchanged);
+            }
+            if !operation.addresses.is_empty() {
+                self.require_routed(&interface)
+                    .await
+                    .map_err(DriverError::Request)?;
+            }
+            let mut writes = 0;
+            for (location, changes) in requests {
+                self.request(
+                    Method::POST,
+                    &location.domain_path(),
+                    Some(location.payload(changes)),
+                    true,
+                )
+                .await
+                .map_err(|error| after(writes, error))?;
+                writes += 1;
+            }
+            Ok(Change::from_writes(writes))
+        }
+    }
+}
+
 impl Execute<GetInterfaceAddresses> for Client {
     type Output = Vec<InterfaceAddress>;
 
@@ -326,6 +406,28 @@ mod tests {
         assert_eq!(
             location(IPV6).domain_path(),
             "/api/mo/sys/ipv6/inst/dom-blue.json"
+        );
+    }
+
+    #[test]
+    fn exact_changes_delete_the_rest_and_add_the_primary_first() {
+        let a = |text: &str| text.parse::<InterfaceAddress>().unwrap();
+        let current = [a("192.0.2.1/24"), a("198.51.100.1/24 secondary")];
+        let wanted = [a("203.0.113.1/24 secondary"), a("192.0.2.1/25")];
+        assert_eq!(
+            exact_changes(&current, &wanted),
+            vec![
+                json!({"addr":"192.0.2.1/24","status":"deleted"}),
+                json!({"addr":"198.51.100.1/24","status":"deleted"}),
+                json!({"addr":"192.0.2.1/25","type":"primary"}),
+                json!({"addr":"203.0.113.1/24","type":"secondary"}),
+            ]
+        );
+        assert!(exact_changes(&current, &current).is_empty());
+        // A changed role keeps the key and rewrites the address.
+        assert_eq!(
+            exact_changes(&[a("192.0.2.1/24 secondary")], &[a("192.0.2.1/24")]),
+            vec![json!({"addr":"192.0.2.1/24","type":"primary"})]
         );
     }
 

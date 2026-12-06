@@ -2726,3 +2726,123 @@ mod switching {
         assert!(only_reads(&task.await.unwrap()));
     }
 }
+
+mod exact_addresses {
+    use super::*;
+    use network_device::{InterfaceAddressSet, SetInterfaceAddresses};
+
+    fn port() -> InterfaceName {
+        InterfaceName::try_from("Ethernet1/10").unwrap()
+    }
+
+    fn set(addresses: &[&str]) -> InterfaceAddressSet {
+        InterfaceAddressSet::new(addresses.iter().map(|text| text.parse().unwrap())).unwrap()
+    }
+
+    fn ipv4(addresses: &[(&str, &str)]) -> (u16, String) {
+        let children: Vec<Value> = addresses
+            .iter()
+            .map(|(addr, kind)| json!({"ipv4Addr":{"attributes":{"addr":addr,"type":kind}}}))
+            .collect();
+        (
+            200,
+            json!({"imdata":[{"ipv4If":{"attributes":{"id":"eth1/10"},"children":children}}]})
+                .to_string(),
+        )
+    }
+
+    fn ipv6(addresses: &[&str]) -> (u16, String) {
+        let children: Vec<Value> = addresses
+            .iter()
+            .map(|addr| json!({"ipv6Addr":{"attributes":{"addr":addr}}}))
+            .collect();
+        (
+            200,
+            json!({"imdata":[{"ipv6If":{"attributes":{"id":"eth1/10"},"children":children}}]})
+                .to_string(),
+        )
+    }
+
+    fn routed() -> (u16, String) {
+        (
+            200,
+            json!({"imdata":[{"l1PhysIf":{"attributes":{"id":"eth1/10","layer":"Layer3"}}}]})
+                .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn addresses_inventory_no_longer_lists_are_removed() {
+        let (url, task) = server(vec![
+            success(),
+            ipv4(&[
+                ("192.0.2.1/24", "primary"),
+                ("198.51.100.1/24", "secondary"),
+            ]),
+            ipv6(&["2001:db8::1/64"]),
+            routed(),
+            success(),
+            success(),
+        ])
+        .await;
+        let change = operation(SetInterfaceAddresses::new(port(), set(&["192.0.2.1/24"])))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Changed { writes: 2 });
+        let records = task.await.unwrap();
+        assert!(
+            records[4]
+                .head
+                .starts_with("POST /api/mo/sys/ipv4/inst/dom-default.json ")
+        );
+        assert_eq!(
+            records[4].body["ipv4Dom"]["children"][0]["ipv4If"]["children"],
+            json!([{"ipv4Addr":{"attributes":{"addr":"198.51.100.1/24","status":"deleted"}}}])
+        );
+        assert_eq!(
+            records[5].body["ipv6Dom"]["children"][0]["ipv6If"]["children"],
+            json!([{"ipv6Addr":{"attributes":{"addr":"2001:db8::1/64","status":"deleted"}}}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_matching_port_is_left_alone_and_an_empty_set_only_deletes() {
+        let (url, task) = server(vec![
+            success(),
+            ipv4(&[("192.0.2.1/24", "primary")]),
+            success(),
+        ])
+        .await;
+        let change = operation(SetInterfaceAddresses::new(port(), set(&["192.0.2.1/24"])))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Unchanged);
+        assert!(
+            task.await
+                .unwrap()
+                .iter()
+                .all(|record| record.head.starts_with("GET "))
+        );
+
+        // Clearing needs no layer check: it only deletes.
+        let (url, task) = server(vec![
+            success(),
+            ipv4(&[("192.0.2.1/24", "primary")]),
+            success(),
+            success(),
+        ])
+        .await;
+        let change = operation(SetInterfaceAddresses::new(
+            port(),
+            InterfaceAddressSet::empty(),
+        ))
+        .run(&client(&url))
+        .await
+        .unwrap();
+        assert_eq!(change, Change::Changed { writes: 1 });
+        let records = task.await.unwrap();
+        assert!(records[3].head.starts_with("POST "));
+    }
+}

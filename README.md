@@ -17,8 +17,8 @@ builder configures transport and policy options individually.
 
 ```toml
 [dependencies]
-network-device = "0.9.0"
-nxapi = "0.12.0"
+network-device = "0.10.0"
+nxapi = "0.13.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -40,6 +40,7 @@ can select at run time. The neutral operations map onto the switch like this:
 | `EnsureVrf` / `RemoveVrf` (VRF `V`) | `l3Inst` `sys/inst-V` with `rtctrlDom` (route distinguisher) and, per address family, `rtctrlDomAf`/`rtctrlAfCtrl` holding the same import and export `rtctrlRttEntry` route targets; one request, only when it differs, deleting families and targets no longer wanted. The `default` and `management` VRFs are refused; removal is refused while an interface is a member (`nwRtVrfMbr`) |
 | `SetInterfaceVrf` | The interface's `nwRtVrfMbr` relation (`vrf member`), to `sys/inst-V` or `sys/inst-default`; a named VRF must exist. NX-OS removes the interface's layer-3 addresses when it changes VRF |
 | `EnsureInterfaceAddress` / `RemoveInterfaceAddress` | `ipv4Addr` (`type` `primary` or `secondary`) / `ipv6Addr` keyed by `addr` under the interface's `ipv4If`/`ipv6If` in the domain of the VRF it is a member of; one request, only when it differs. A new primary deletes the old primary in the same request, and a changed prefix length replaces the address. A switch port (`layer` `Layer2`), a secondary without a primary, and removing the primary while secondaries remain are refused without writing |
+| `SetInterfaceAddresses` | Reads both families in the interface's VRF and sends at most one request per family: deletions of the addresses not in the set, then the missing ones, primary first. A non-empty set on a switch port is refused without writing; an empty set only deletes |
 | `SetInterfaceLayer` | `l1PhysIf` `layer` (`Layer3` routed, `Layer2` switched) with the `admin_layer` flag added to `userCfgdFlags`; one request, only when it differs. Making a port switched is refused while it holds addresses or belongs to a VRF other than `default` |
 | `EnsureVlan` / `RemoveVlan` | `l2BD` keyed by `fabEncap` (`vlan-10`) under `sys/bd`; an unnamed VLAN carries the NX-OS default name (`VLAN0010`). VLANs 3968 to 4094 (reserved) and removing VLAN 1 are refused |
 | `SetSwitchPort` | `l1PhysIf` `mode` `access` with `accessVlan`, or `trunk` with `nativeVlan` and `trunkVlans` ranges; only when it differs. A routed port and an access VLAN the switch does not define are refused without writing |
