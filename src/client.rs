@@ -1,6 +1,6 @@
 use crate::{
     BandwidthPolicy, Direction, EnforcementOperation, EthernetInterface, IpQosClassifier,
-    PolicyName, StoredSession, dme, ipqos, session::SessionStore,
+    PolicyName, StoredSession, dme, ipqos, session::SessionStore, switching::FIRST_RESERVED_VLAN,
 };
 use reqwest::{
     Method, Url,
@@ -114,6 +114,8 @@ struct ClientOptions {
     /// Prefix for SDK-owned per-interface policy maps. Defaults to "nxapi".
     /// Set it to an existing prefix to manage policies created under that prefix.
     pub policy_prefix: String,
+    /// VLANs the driver may use to carry VRFs over VXLAN. Defaults to none.
+    pub overlay_vlans: Option<(u16, u16)>,
     /// Maximum response size in bytes.
     pub max_response_bytes: usize,
 }
@@ -125,6 +127,7 @@ impl Default for ClientOptions {
             allow_http: false,
             insecure_skip_tls_verify: false,
             policy_prefix: "nxapi".into(),
+            overlay_vlans: None,
             max_response_bytes: 1024 * 1024,
         }
     }
@@ -160,6 +163,14 @@ impl ClientBuilder {
     /// Set the prefix for SDK-owned policy maps.
     pub fn policy_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.options.policy_prefix = prefix.into();
+        self
+    }
+
+    /// Reserve the VLANs `first` through `last` for carrying VRFs over VXLAN,
+    /// one per VRF. Nothing else may use them. Without a range the driver
+    /// cannot add an overlay to a VRF.
+    pub fn overlay_vlans(mut self, first: u16, last: u16) -> Self {
+        self.options.overlay_vlans = Some((first, last));
         self
     }
 
@@ -319,6 +330,14 @@ impl Client {
         if options.timeout.is_zero() || options.max_response_bytes == 0 {
             return Err(Error::Configuration(
                 "timeout and response size must be positive",
+            ));
+        }
+        if options
+            .overlay_vlans
+            .is_some_and(|(first, last)| first < 2 || last < first || last >= FIRST_RESERVED_VLAN)
+        {
+            return Err(Error::Configuration(
+                "overlay VLANs must be a range within 2 to 3967",
             ));
         }
         if options.policy_prefix.is_empty()
@@ -1174,6 +1193,12 @@ impl Client {
     }
 
     /// Name prefix of the per-interface throttle policies.
+    /// The VLANs reserved for overlays, in order; empty without a range.
+    pub(crate) fn overlay_vlans(&self) -> impl Iterator<Item = u16> + use<> {
+        let (first, last) = self.options.overlay_vlans.unwrap_or((1, 0));
+        first..=last
+    }
+
     pub(crate) fn policy_prefix(&self) -> &str {
         &self.options.policy_prefix
     }

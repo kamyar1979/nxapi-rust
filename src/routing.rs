@@ -3,7 +3,9 @@
 //! A neutral VRF `V` is the `l3Inst` `sys/inst-V` with its `rtctrlDom`
 //! carrying the route distinguisher, one `rtctrlDomAf`/`rtctrlAfCtrl` per
 //! address family, and the same import and export route targets in every
-//! family. An interface's table is its `nwRtVrfMbr` relation (`vrf member`).
+//! family. EVPN route targets are a second `rtctrlAfCtrl` in each family; they
+//! and a distinguisher the switch derives (`rd auto`) belong to the VRF's
+//! overlay (`overlay.rs`) and are left alone here. An interface's table is its `nwRtVrfMbr` relation (`vrf member`).
 //! A static route is an `ipv4Nexthop`/`ipv6Nexthop` under the route's prefix
 //! in the VRF's `ipv4Dom`/`ipv6Dom`; the global table is the `default` VRF.
 //!
@@ -33,16 +35,21 @@ const DEFAULT_VRF: &str = "default";
 /// VRFs the device owns; the driver never defines or removes them.
 const RESERVED_VRFS: [&str; 2] = [DEFAULT_VRF, "management"];
 /// What the DME stores for "no route distinguisher".
-const NO_DISTINGUISHER: &str = "unknown:unknown:0:0";
+pub(crate) const NO_DISTINGUISHER: &str = "unknown:unknown:0:0";
+/// What the DME stores for one the switch derives (`rd auto`). It can only be
+/// set while there is none.
+pub(crate) const DERIVED_DISTINGUISHER: &str = "rd:unknown:0:0";
+/// The type of a family's EVPN route-target control.
+pub(crate) const EVPN_TYPE: &str = "l2vpn-evpn";
 
-fn family_type(family: AddressFamily) -> &'static str {
+pub(crate) fn family_type(family: AddressFamily) -> &'static str {
     match family {
         AddressFamily::Ipv4 => "ipv4-ucast",
         AddressFamily::Ipv6 => "ipv6-ucast",
     }
 }
 
-fn family_of_type(value: &str) -> Option<AddressFamily> {
+pub(crate) fn family_of_type(value: &str) -> Option<AddressFamily> {
     match value {
         "ipv4-ucast" => Some(AddressFamily::Ipv4),
         "ipv6-ucast" => Some(AddressFamily::Ipv6),
@@ -50,9 +57,14 @@ fn family_of_type(value: &str) -> Option<AddressFamily> {
     }
 }
 
-/// `as2-nn4:65000:100`, `ipv4-nn2:192.0.2.1:7` or `as4-nn2:4200000000:7`.
+/// `as2-nn2:65000:100`, `as2-nn4:65000:70000`, `ipv4-nn2:192.0.2.1:7` or
+/// `as4-nn2:4200000000:7`. NX-OS refuses the `nn4` spelling of a number that
+/// fits two bytes.
 fn community_body(value: ExtendedCommunity) -> String {
     match value {
+        ExtendedCommunity::TwoByteAsn { asn, number } if number <= u32::from(u16::MAX) => {
+            format!("as2-nn2:{asn}:{number}")
+        }
         ExtendedCommunity::TwoByteAsn { asn, number } => format!("as2-nn4:{asn}:{number}"),
         ExtendedCommunity::Ipv4 { address, number } => format!("ipv4-nn2:{address}:{number}"),
         ExtendedCommunity::FourByteAsn { asn, number } => format!("as4-nn2:{asn}:{number}"),
@@ -72,13 +84,13 @@ fn target_dme(value: ExtendedCommunity) -> String {
 
 /// Reads a DME `rd:` or `route-target:` value; `Ok(None)` for an unset one.
 fn community_of_dme(value: &str, prefix: &str) -> Result<Option<ExtendedCommunity>, Error> {
-    if value.is_empty() || value.starts_with("unknown:") {
+    if value.is_empty() || value.starts_with("unknown:") || value == DERIVED_DISTINGUISHER {
         return Ok(None);
     }
     let body = value
         .strip_prefix(prefix)
         .and_then(|rest| rest.split_once(':'))
-        .filter(|(kind, _)| matches!(*kind, "as2-nn4" | "ipv4-nn2" | "as4-nn2"))
+        .filter(|(kind, _)| matches!(*kind, "as2-nn2" | "as2-nn4" | "ipv4-nn2" | "as4-nn2"))
         .map(|(_, neutral)| neutral)
         .ok_or(Error::Response("unexpected route distinguisher or target"))?;
     body.parse()
@@ -86,7 +98,7 @@ fn community_of_dme(value: &str, prefix: &str) -> Result<Option<ExtendedCommunit
         .map_err(|_| Error::Response("unexpected route distinguisher or target"))
 }
 
-fn check_owned(name: &VrfName) -> Result<(), DriverError> {
+pub(crate) fn check_owned(name: &VrfName) -> Result<(), DriverError> {
     if RESERVED_VRFS.contains(&name.as_str()) {
         return Err(DriverError::Request(Error::Configuration(
             "the default and management VRFs belong to the device",
@@ -115,16 +127,63 @@ fn membership_target(membership: &VrfMembership) -> String {
 
 /// Route targets of one family.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct Targets {
-    import: BTreeSet<ExtendedCommunity>,
-    export: BTreeSet<ExtendedCommunity>,
+pub(crate) struct Targets {
+    pub(crate) import: BTreeSet<ExtendedCommunity>,
+    pub(crate) export: BTreeSet<ExtendedCommunity>,
+}
+
+impl Targets {
+    /// The control of `kind` holding exactly these targets, deleting what
+    /// `had` has beyond them.
+    pub(crate) fn control(&self, kind: &str, had: &Self) -> Value {
+        let policy = |direction: &str,
+                      wanted: &BTreeSet<ExtendedCommunity>,
+                      had: &BTreeSet<ExtendedCommunity>| {
+            let mut entries: Vec<Value> = wanted
+                .iter()
+                .map(|target| json!({"rtctrlRttEntry":{"attributes":{"rtt":target_dme(*target)}}}))
+                .collect();
+            entries.extend(had.difference(wanted).map(|target| {
+                json!({"rtctrlRttEntry":{"attributes":{"rtt":target_dme(*target),"status":"deleted"}}})
+            }));
+            json!({"rtctrlRttP":{"attributes":{"type":direction},"children":entries}})
+        };
+        json!({"rtctrlAfCtrl":{"attributes":{"type":kind},"children":[
+            policy("import", &self.import, &had.import),
+            policy("export", &self.export, &had.export),
+        ]}})
+    }
+
+    fn read(control: &Value) -> Result<Self, Error> {
+        let mut targets = Self::default();
+        for policy in children(control).filter_map(|child| child.get("rtctrlRttP")) {
+            let slot = match attribute(policy, "type") {
+                Some("import") => &mut targets.import,
+                Some("export") => &mut targets.export,
+                _ => continue,
+            };
+            for entry in children(policy).filter_map(|child| child.get("rtctrlRttEntry")) {
+                slot.extend(community_of_dme(
+                    attribute(entry, "rtt").unwrap_or(""),
+                    "route-target:",
+                )?);
+            }
+        }
+        Ok(targets)
+    }
 }
 
 /// A VRF as the DME holds it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ObservedVrf {
-    distinguisher: Option<ExtendedCommunity>,
-    families: BTreeMap<AddressFamily, Targets>,
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ObservedVrf {
+    pub(crate) distinguisher: Option<ExtendedCommunity>,
+    pub(crate) families: BTreeMap<AddressFamily, Targets>,
+    /// Whether the switch derives the distinguisher.
+    pub(crate) derived: bool,
+    /// The `encap` of an L3 VNI (`vxlan-50100`), when it has one.
+    pub(crate) encap: Option<String>,
+    /// EVPN route targets of the families that have a control for them.
+    pub(crate) evpn: BTreeMap<AddressFamily, Targets>,
 }
 
 impl ObservedVrf {
@@ -140,7 +199,13 @@ impl ObservedVrf {
                 .iter()
                 .map(|family| (*family, targets.clone()))
                 .collect(),
+            ..Self::default()
         }
+    }
+
+    /// Whether the VRF itself is `wanted`, its overlay aside.
+    fn defines(&self, wanted: &Self) -> bool {
+        self.distinguisher == wanted.distinguisher && self.families == wanted.families
     }
 
     fn into_vrf(self, name: VrfName) -> Result<Vrf, Error> {
@@ -185,31 +250,29 @@ fn parse_vrf(body: &Value) -> Result<Option<ObservedVrf>, Error> {
         _ => return Err(Error::Response("ambiguous VRF data")),
     };
     let mut observed = ObservedVrf {
-        distinguisher: None,
-        families: BTreeMap::new(),
+        encap: attribute(instance, "encap")
+            .filter(|encap| encap.starts_with("vxlan-"))
+            .map(str::to_owned),
+        ..ObservedVrf::default()
     };
     for domain in children(instance).filter_map(|child| child.get("rtctrlDom")) {
-        observed.distinguisher = community_of_dme(attribute(domain, "rd").unwrap_or(""), "rd:")?;
+        let distinguisher = attribute(domain, "rd").unwrap_or("");
+        observed.derived = distinguisher == DERIVED_DISTINGUISHER;
+        observed.distinguisher = community_of_dme(distinguisher, "rd:")?;
         for af in children(domain).filter_map(|child| child.get("rtctrlDomAf")) {
             let Some(family) = attribute(af, "type").and_then(family_of_type) else {
                 continue;
             };
-            let targets = observed.families.entry(family).or_default();
+            observed.families.entry(family).or_default();
             for control in children(af).filter_map(|child| child.get("rtctrlAfCtrl")) {
-                for policy in children(control).filter_map(|child| child.get("rtctrlRttP")) {
-                    let slot = match attribute(policy, "type") {
-                        Some("import") => &mut targets.import,
-                        Some("export") => &mut targets.export,
-                        _ => continue,
-                    };
-                    for entry in children(policy).filter_map(|child| child.get("rtctrlRttEntry")) {
-                        if let Some(target) = community_of_dme(
-                            attribute(entry, "rtt").unwrap_or(""),
-                            "route-target:",
-                        )? {
-                            slot.insert(target);
-                        }
+                match attribute(control, "type") {
+                    Some(EVPN_TYPE) => {
+                        observed.evpn.insert(family, Targets::read(control)?);
                     }
+                    Some(kind) if kind == family_type(family) => {
+                        observed.families.insert(family, Targets::read(control)?);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -227,25 +290,8 @@ fn vrf_payload(name: &str, wanted: &ObservedVrf, current: Option<&ObservedVrf>) 
             let had = current
                 .and_then(|current| current.families.get(family))
                 .unwrap_or(&empty);
-            let policy = |direction: &str,
-                          wanted: &BTreeSet<ExtendedCommunity>,
-                          had: &BTreeSet<ExtendedCommunity>| {
-                let mut entries: Vec<Value> = wanted
-                    .iter()
-                    .map(|target| json!({"rtctrlRttEntry":{"attributes":{"rtt":target_dme(*target)}}}))
-                    .collect();
-                entries.extend(had.difference(wanted).map(|target| {
-                    json!({"rtctrlRttEntry":{"attributes":{"rtt":target_dme(*target),"status":"deleted"}}})
-                }));
-                json!({"rtctrlRttP":{"attributes":{"type":direction},"children":entries}})
-            };
             let kind = family_type(*family);
-            json!({"rtctrlDomAf":{"attributes":{"type":kind},"children":[
-                {"rtctrlAfCtrl":{"attributes":{"type":kind},"children":[
-                    policy("import", &targets.import, &had.import),
-                    policy("export", &targets.export, &had.export),
-                ]}}
-            ]}})
+            json!({"rtctrlDomAf":{"attributes":{"type":kind},"children":[targets.control(kind, had)]}})
         })
         .collect();
     if let Some(current) = current {
@@ -259,9 +305,13 @@ fn vrf_payload(name: &str, wanted: &ObservedVrf, current: Option<&ObservedVrf>) 
                 }),
         );
     }
+    let mut domain = json!({"name":name});
+    // An unchanged distinguisher is not repeated: the switch may derive it.
+    if current.is_none_or(|current| current.distinguisher != wanted.distinguisher) {
+        domain["rd"] = json!(distinguisher_dme(wanted.distinguisher));
+    }
     json!({"l3Inst":{"attributes":{"name":name},"children":[
-        {"rtctrlDom":{"attributes":{"name":name,"rd":distinguisher_dme(wanted.distinguisher)},
-            "children":families}}
+        {"rtctrlDom":{"attributes":domain,"children":families}}
     ]}})
 }
 
@@ -355,7 +405,7 @@ impl RouteLocation {
 }
 
 impl Client {
-    async fn read_vrf(&self, name: &str) -> Result<Option<ObservedVrf>, Error> {
+    pub(crate) async fn read_vrf(&self, name: &str) -> Result<Option<ObservedVrf>, Error> {
         let path = format!("{}?rsp-subtree=full", vrf_path(name));
         let body = self.request(Method::GET, &path, None, true).await?;
         parse_vrf(&body)
@@ -471,7 +521,10 @@ impl Execute<EnsureVrf> for Client {
                 .read_vrf(name.as_str())
                 .await
                 .map_err(DriverError::Request)?;
-            if current.as_ref() == Some(&wanted) {
+            if current
+                .as_ref()
+                .is_some_and(|current| current.defines(&wanted))
+            {
                 return Ok(Change::Unchanged);
             }
             self.request(
@@ -684,7 +737,8 @@ mod tests {
     #[test]
     fn communities_use_the_dme_spelling_both_ways() {
         for (neutral, dme) in [
-            ("65000:100", "as2-nn4:65000:100"),
+            ("65000:100", "as2-nn2:65000:100"),
+            ("65000:70000", "as2-nn4:65000:70000"),
             ("192.0.2.1:7", "ipv4-nn2:192.0.2.1:7"),
             ("4200000000:7", "as4-nn2:4200000000:7"),
         ] {
@@ -737,11 +791,45 @@ mod tests {
         let text = payload.to_string();
         assert!(text.contains(r#""rd":"unknown:unknown:0:0""#));
         assert!(text.contains(
-            r#"{"rtctrlRttEntry":{"attributes":{"rtt":"route-target:as2-nn4:65000:2","status":"deleted"}}}"#
+            r#"{"rtctrlRttEntry":{"attributes":{"rtt":"route-target:as2-nn2:65000:2","status":"deleted"}}}"#
         ));
         assert!(text.contains(
             r#"{"rtctrlDomAf":{"attributes":{"status":"deleted","type":"ipv6-ucast"}}}"#
         ));
+    }
+
+    /// `rd auto` and EVPN targets, as NX-OS 9.3(6) returns them.
+    #[test]
+    fn an_overlay_is_not_part_of_the_vrf_itself() {
+        let control = |kind: &str, target: &str| {
+            json!({"rtctrlAfCtrl":{"attributes":{"type":kind},"children":[
+                {"rtctrlRttP":{"attributes":{"type":"import"},"children":[
+                    {"rtctrlRttEntry":{"attributes":{"rtt":target}}}]}}]}})
+        };
+        let body = json!({"imdata":[{"l3Inst":{
+            "attributes":{"name":"blue","encap":"vxlan-50100"},"children":[
+            {"rtctrlDom":{"attributes":{"name":"blue","rd":"rd:unknown:0:0"},"children":[
+                {"rtctrlDomAf":{"attributes":{"type":"ipv4-ucast"},"children":[
+                    control("ipv4-ucast", "route-target:as2-nn2:65000:1"),
+                    control("l2vpn-evpn", "route-target:as2-nn2:65000:9")]}}]}}]}}]});
+        let observed = parse_vrf(&body).unwrap().unwrap();
+        assert!(observed.derived);
+        assert_eq!(observed.encap.as_deref(), Some("vxlan-50100"));
+        assert_eq!(
+            observed.evpn[&AddressFamily::Ipv4].import,
+            [community("65000:9")].into()
+        );
+        let vrf = Vrf::new(VrfName::new("blue").unwrap(), [AddressFamily::Ipv4])
+            .unwrap()
+            .import_targets([community("65000:1")]);
+        assert!(observed.defines(&ObservedVrf::wanted(&vrf)));
+        let wider = ObservedVrf::wanted(&vrf.clone().export_targets([community("65000:1")]));
+        let payload = vrf_payload("blue", &wider, Some(&observed)).to_string();
+        assert!(!payload.contains(r#""rd""#) && !payload.contains("evpn"));
+        assert_eq!(
+            observed.into_vrf(VrfName::new("blue").unwrap()).unwrap(),
+            vrf
+        );
     }
 
     #[test]

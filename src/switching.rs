@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 
 /// First VLAN of the range NX-OS reserves for internal use by default.
-const FIRST_RESERVED_VLAN: u16 = 3968;
+pub(crate) const FIRST_RESERVED_VLAN: u16 = 3968;
 
 fn encap(id: VlanId) -> String {
     format!("vlan-{id}")

@@ -17,8 +17,8 @@ builder configures transport and policy options individually.
 
 ```toml
 [dependencies]
-network-device = "0.10.0"
-nxapi = "0.13.0"
+network-device = "0.11.0"
+nxapi = "0.14.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -34,10 +34,12 @@ can select at run time. The neutral operations map onto the switch like this:
 | `RemoveBandwidthPolicy` | Both maps removed; refused while attached |
 | `AttachBandwidthPolicy` / `DetachBandwidthPolicy`, interface scope | `P-in`/`P-out` attached to (detached from) the interface; another policy already attached is refused |
 | `SetInterfaceBandwidthLimit` / `RemoveInterfaceBandwidthLimit` | The per-interface throttle (`<prefix>-<interface>-in`/`-out`) |
-| `GetInterfaceState`, `GetBandwidthPolicy`, `GetInterfacePolicies`, `GetAccessList`, `GetVrf`, `GetInterfaceAddresses`, `GetInterfaceLayer`, `GetVlan`, `GetSwitchPort` | Read back from the DME |
+| `GetInterfaceState`, `GetBandwidthPolicy`, `GetInterfacePolicies`, `GetAccessList`, `GetVrf`, `GetVrfOverlay`, `GetBgpVrf`, `GetInterfaceAddresses`, `GetInterfaceLayer`, `GetVlan`, `GetSwitchPort` | Read back from the DME |
 | `EnsureAccessList` / `RemoveAccessList` (list `N`) | One ACL `N` per address family it uses, plus class map `N` when attached; written in one request per family, only when it differs. Removal refuses while a policy map uses `N` |
 | `AttachBandwidthPolicy` / `DetachBandwidthPolicy`, access-list scope `N` | Class `N`, policed at `P`'s rate, in the policy map `P-<interface>-in`/`-out`, which is attached to the interface; the map holds one class per list and is removed with its last class. Ensuring `P` keeps these rates in sync |
 | `EnsureVrf` / `RemoveVrf` (VRF `V`) | `l3Inst` `sys/inst-V` with `rtctrlDom` (route distinguisher) and, per address family, `rtctrlDomAf`/`rtctrlAfCtrl` holding the same import and export `rtctrlRttEntry` route targets; one request, only when it differs, deleting families and targets no longer wanted. The `default` and `management` VRFs are refused; removal is refused while an interface is a member (`nwRtVrfMbr`) |
+| `EnsureVrfOverlay` / `RemoveVrfOverlay` (VRF `V`) | The L3 VNI as `V`'s `encap`, EVPN route targets in each address family, `rd auto` when `V` has no route distinguisher, a transit VLAN mapped to the VNI with its interface in `V`, and the VNI on `nve1`; one request, only when something differs (two when the VNI changes). See [VRF overlays](#vrf-overlays) |
+| `EnsureBgpVrf` / `RemoveBgpVrf` (VRF `V`) | `bgpDom` `sys/bgp/inst/dom-V` redistributing connected and static routes in each address family through the route map `<prefix>-all`, which permits everything, is created with the first instance and stays; `advertise l2vpn evpn` when it uses the overlay. No BGP process, another AS number, a missing VRF, and removal while it has neighbours are refused without writing |
 | `SetInterfaceVrf` | The interface's `nwRtVrfMbr` relation (`vrf member`), to `sys/inst-V` or `sys/inst-default`; a named VRF must exist. NX-OS removes the interface's layer-3 addresses when it changes VRF |
 | `EnsureInterfaceAddress` / `RemoveInterfaceAddress` | `ipv4Addr` (`type` `primary` or `secondary`) / `ipv6Addr` keyed by `addr` under the interface's `ipv4If`/`ipv6If` in the domain of the VRF it is a member of; one request, only when it differs. A new primary deletes the old primary in the same request, and a changed prefix length replaces the address. A switch port (`layer` `Layer2`), a secondary without a primary, and removing the primary while secondaries remain are refused without writing |
 | `SetInterfaceAddresses` | Reads both families in the interface's VRF and sends at most one request per family: deletions of the addresses not in the set, then the missing ones, primary first. A non-empty set on a switch port is refused without writing; an empty set only deletes |
@@ -54,6 +56,30 @@ retryable HTTP failures are `Transient` (every neutral write converges, so a
 retry is safe), 401/403 are `Authentication`, and device or configuration
 errors are `Rejected`, each with the number of writes acknowledged before the
 failure.
+
+### VRF overlays
+
+NX-OS forwards an L3 VNI through a VLAN, so a VRF's overlay uses one up.
+Reserve a range that nothing else on the switch uses:
+
+```rust
+let builder = nxapi::Client::builder("https://192.0.2.10").overlay_vlans(3000, 3099);
+```
+
+The driver takes the lowest free VLAN and keeps it until the overlay is
+removed; a VLAN that already carries the VNI for the VRF is reused. Without a
+range, adding an overlay is `ErrorKind::Unsupported`; reading and removing one
+still work. Do not add overlays to one switch from two places at once, since
+both could pick the same VLAN.
+
+The switch must already have the features, a BGP process and an `nve1` that
+uses `host-reachability protocol bgp`; the driver never creates them. It was
+checked on virtual switches running NX-OS 9.3(6).
+
+NX-OS applies an overlay in the background: the VNI comes up some seconds after
+the operation returns. It also holds the name of a deleted VRF for up to a
+minute (`Delete Holddown` in `show vrf`). A VRF created again in that time is
+accepted, stays down, and comes up by itself when the hold ends.
 
 ## Operational eDSL
 

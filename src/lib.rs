@@ -8,6 +8,7 @@
 
 mod access;
 mod addressing;
+mod bgp;
 mod client;
 mod connector;
 mod dme;
@@ -16,6 +17,7 @@ pub mod ipqos;
 mod layer;
 mod neutral;
 mod operation;
+mod overlay;
 pub mod policy;
 mod routing;
 mod session;

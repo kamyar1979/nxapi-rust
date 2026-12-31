@@ -2005,13 +2005,13 @@ mod routing {
         (
             200,
             json!({"imdata":[{"l3Inst":{"attributes":{"name":"blue"},"children":[
-                {"rtctrlDom":{"attributes":{"name":"blue","rd":"rd:as2-nn4:65000:1"},"children":[
+                {"rtctrlDom":{"attributes":{"name":"blue","rd":"rd:as2-nn2:65000:1"},"children":[
                     {"rtctrlDomAf":{"attributes":{"type":"ipv4-ucast"},"children":[
                         {"rtctrlAfCtrl":{"attributes":{"type":"ipv4-ucast"},"children":[
                             {"rtctrlRttP":{"attributes":{"type":"import"},"children":[
-                                {"rtctrlRttEntry":{"attributes":{"rtt":"route-target:as2-nn4:65000:1"}}}]}},
+                                {"rtctrlRttEntry":{"attributes":{"rtt":"route-target:as2-nn2:65000:1"}}}]}},
                             {"rtctrlRttP":{"attributes":{"type":"export"},"children":[
-                                {"rtctrlRttEntry":{"attributes":{"rtt":"route-target:as2-nn4:65000:1"}}}]}}
+                                {"rtctrlRttEntry":{"attributes":{"rtt":"route-target:as2-nn2:65000:1"}}}]}}
                         ]}}
                     ]}}
                 ]}}
@@ -2063,7 +2063,7 @@ mod routing {
         );
         assert_eq!(
             records[1].body["l3Inst"]["children"][0]["rtctrlDom"]["attributes"]["rd"],
-            "rd:as2-nn4:65000:1"
+            "rd:as2-nn2:65000:1"
         );
         let read = operation(GetVrf::new(blue()));
         let (url, _task) = server(vec![vrf_on_switch()]).await;
@@ -2844,5 +2844,439 @@ mod exact_addresses {
         assert_eq!(change, Change::Changed { writes: 1 });
         let records = task.await.unwrap();
         assert!(records[3].head.starts_with("POST "));
+    }
+}
+
+/// VRF overlays and BGP instances, with the objects NX-OS 9.3(6) returns.
+mod overlay {
+    use super::*;
+    use network_device::{
+        AddressFamily, Asn, BgpVrf, EnsureBgpVrf, EnsureVrfOverlay, GetBgpVrf, GetVrfOverlay,
+        RemoveBgpVrf, RemoveVrfOverlay, Vni, VrfName, VrfOverlay,
+    };
+
+    fn blue() -> VrfName {
+        VrfName::new("blue").unwrap()
+    }
+
+    fn wanted() -> VrfOverlay {
+        let target = || "65000:1".parse().unwrap();
+        VrfOverlay::new(blue(), Vni::new(50100).unwrap())
+            .import_targets([target()])
+            .export_targets([target()])
+    }
+
+    fn instance() -> BgpVrf {
+        BgpVrf::new(blue(), Asn::new(65000).unwrap(), [AddressFamily::Ipv4])
+            .unwrap()
+            .overlay(true)
+    }
+
+    fn driver(origin: &str) -> Client {
+        let mut client = client_builder(origin)
+            .overlay_vlans(3000, 3001)
+            .build()
+            .unwrap();
+        client.set_session_cookie("APIC-cookie=test-token").unwrap();
+        client
+    }
+
+    fn objects(items: Value) -> (u16, String) {
+        let count = items.as_array().unwrap().len().to_string();
+        (200, json!({"totalCount":count,"imdata":items}).to_string())
+    }
+
+    fn one(class: &str, attributes: Value) -> (u16, String) {
+        objects(json!([{ (class): {"attributes":attributes} }]))
+    }
+
+    fn none() -> (u16, String) {
+        objects(json!([]))
+    }
+
+    fn control(kind: &str) -> Value {
+        let policy = |direction: &str| {
+            json!({"rtctrlRttP":{"attributes":{"type":direction},"children":[
+                {"rtctrlRttEntry":{"attributes":{"rtt":"route-target:as2-nn2:65000:1"}}}]}})
+        };
+        json!({"rtctrlAfCtrl":{"attributes":{"type":kind},
+            "children":[policy("export"), policy("import")]}})
+    }
+
+    fn vrf(encap: &str, distinguisher: &str, controls: Value) -> (u16, String) {
+        objects(
+            json!([{"l3Inst":{"attributes":{"name":"blue","encap":encap},"children":[
+            {"rtctrlDom":{"attributes":{"name":"blue","rd":distinguisher},"children":[
+                {"rtctrlDomAf":{"attributes":{"type":"ipv4-ucast"},"children":controls}}]}}]}}]),
+        )
+    }
+
+    fn local_vrf() -> (u16, String) {
+        vrf(
+            "unknown",
+            "unknown:unknown:0:0",
+            json!([control("ipv4-ucast")]),
+        )
+    }
+
+    fn carried_vrf(encap: &str) -> (u16, String) {
+        vrf(
+            encap,
+            "rd:unknown:0:0",
+            json!([control("ipv4-ucast"), control("l2vpn-evpn")]),
+        )
+    }
+
+    fn endpoint() -> (u16, String) {
+        one(
+            "nvoEp",
+            json!({"epId":"1","adminSt":"enabled","hostReach":"bgp"}),
+        )
+    }
+
+    fn vlan(vlan: &str) -> (u16, String) {
+        one("l2BD", json!({"fabEncap":vlan,"accEncap":"vxlan-50100"}))
+    }
+
+    fn interface(table: &str) -> (u16, String) {
+        objects(
+            json!([{"sviIf":{"attributes":{"id":"vlan3000","adminSt":"up"},"children":[
+            {"nwRtVrfMbr":{"attributes":{"tDn":table}}}]}}]),
+        )
+    }
+
+    fn kind(error: &nxapi::DriverError) -> ErrorKind {
+        error.kind()
+    }
+
+    #[tokio::test]
+    async fn an_overlay_takes_the_first_free_vlan_in_one_write() {
+        let (url, task) = server(vec![
+            local_vrf(),
+            endpoint(),
+            none(),
+            none(),
+            objects(json!([
+                {"l2BD":{"attributes":{"fabEncap":"vlan-1","accEncap":"unknown"}}},
+                {"l2BD":{"attributes":{"fabEncap":"vlan-3000","accEncap":"vxlan-50099"}}}])),
+            objects(json!([{"sviIf":{"attributes":{"id":"vlan3000"}}}])),
+            none(),
+        ])
+        .await;
+        let change = operation(EnsureVrfOverlay::new(wanted()))
+            .run(&driver(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::from_writes(1));
+        let requests = task.await.unwrap();
+        let write = requests.last().unwrap();
+        assert!(write.head.starts_with("POST /api/mo/sys.json "));
+        let body = write.body.to_string();
+        for part in [
+            r#""encap":"vxlan-50100""#,
+            r#""rd":"rd:unknown:0:0""#,
+            r#""type":"l2vpn-evpn""#,
+            r#"{"accEncap":"vxlan-50100","fabEncap":"vlan-3001"}"#,
+            r#"{"adminSt":"up","id":"vlan3001"}"#,
+            r#"{"tDn":"sys/inst-blue"}"#,
+            r#"{"forward":"enabled","id":"vlan3001"}"#,
+            r#"{"associateVrfFlag":"yes","vni":"50100"}"#,
+        ] {
+            assert!(body.contains(part), "{part} is missing");
+        }
+        // The VRF routes no IPv6, so the interface gets none.
+        assert!(!body.contains("ipv6"));
+    }
+
+    fn complete() -> Vec<(u16, String)> {
+        vec![
+            carried_vrf("vxlan-50100"),
+            endpoint(),
+            one("l3Inst", json!({"name":"blue","encap":"vxlan-50100"})),
+            vlan("vlan-3000"),
+            interface("sys/inst-blue"),
+            one("nvoNw", json!({"vni":"50100","associateVrfFlag":"yes"})),
+            one("ipv4If", json!({"id":"vlan3000","forward":"enabled"})),
+            one(
+                "icmpv4If",
+                json!({"id":"vlan3000","ctrl":"port-unreachable"}),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_complete_overlay_is_left_alone_even_without_a_vlan_range() {
+        let (url, task) = server(complete()).await;
+        let change = operation(EnsureVrfOverlay::new(wanted()))
+            .run(&client(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::Unchanged);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_overlay_is_repaired_on_its_own_vlan() {
+        let mut responses = complete();
+        responses.truncate(5);
+        responses.extend([none(), none()]);
+        let (url, task) = server(responses).await;
+        let change = operation(EnsureVrfOverlay::new(wanted()))
+            .run(&driver(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::from_writes(1));
+        let body = task.await.unwrap().pop().unwrap().body.to_string();
+        assert!(body.contains(r#""fabEncap":"vlan-3000""#));
+        assert!(!body.contains(r#""rd""#));
+    }
+
+    #[tokio::test]
+    async fn another_vni_replaces_the_old_one_after_removing_it() {
+        let (url, task) = server(vec![
+            carried_vrf("vxlan-50099"),
+            endpoint(),
+            none(),
+            none(),
+            objects(json!([{"l2BD":{"attributes":{"fabEncap":"vlan-3000"}}}])),
+            none(),
+            vlan("vlan-3000"),
+            interface("sys/inst-blue"),
+            none(),
+            none(),
+        ])
+        .await;
+        let change = operation(EnsureVrfOverlay::new(wanted()))
+            .run(&driver(&url))
+            .await
+            .unwrap();
+        assert_eq!(change, Change::from_writes(2));
+        let mut requests = task.await.unwrap();
+        let added = requests.pop().unwrap().body.to_string();
+        let removed = requests.pop().unwrap().body.to_string();
+        assert!(removed.contains(r#"{"status":"deleted","vni":"50099"}"#));
+        assert!(removed.contains(r#"{"fabEncap":"vlan-3000","status":"deleted"}"#));
+        assert!(added.contains(r#""fabEncap":"vlan-3001""#));
+        assert!(added.contains(r#""rd":"rd:unknown:0:0""#));
+    }
+
+    #[tokio::test]
+    async fn an_overlay_the_switch_cannot_take_is_refused_without_writing() {
+        let other_vrf = one("l3Inst", json!({"name":"red","encap":"vxlan-50100"}));
+        let full = objects(json!([
+            {"l2BD":{"attributes":{"fabEncap":"vlan-3000"}}},
+            {"l2BD":{"attributes":{"fabEncap":"vlan-3001"}}}]));
+        for (responses, reason) in [
+            (vec![none()], "not defined"),
+            (vec![local_vrf(), none()], "tunnel endpoint"),
+            (vec![local_vrf(), endpoint(), other_vrf], "another VRF"),
+            (
+                vec![local_vrf(), endpoint(), none(), vlan("vlan-10"), none()],
+                "VLAN of the switch",
+            ),
+            (
+                vec![
+                    local_vrf(),
+                    endpoint(),
+                    none(),
+                    vlan("vlan-3000"),
+                    interface("sys/inst-red"),
+                ],
+                "VLAN of the switch",
+            ),
+            (
+                vec![local_vrf(), endpoint(), none(), none(), full, none()],
+                "reserved for overlays",
+            ),
+        ] {
+            let (url, task) = server(responses).await;
+            let error = operation(EnsureVrfOverlay::new(wanted()))
+                .run(&driver(&url))
+                .await
+                .unwrap_err();
+            assert_eq!(kind(&error), ErrorKind::Rejected);
+            let cause = std::error::Error::source(&error).unwrap().to_string();
+            assert!(cause.contains(reason), "{cause}");
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn without_reserved_vlans_an_overlay_is_unsupported() {
+        let (url, task) = server(vec![local_vrf(), endpoint(), none(), none()]).await;
+        let error = operation(EnsureVrfOverlay::new(wanted()))
+            .run(&client(&url))
+            .await
+            .unwrap_err();
+        assert_eq!(kind(&error), ErrorKind::Unsupported);
+        task.await.unwrap();
+        for (first, last) in [(1, 10), (20, 10), (3900, 3968)] {
+            assert!(
+                client_builder("http://127.0.0.1:1")
+                    .overlay_vlans(first, last)
+                    .build()
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_overlay_is_read_and_removed_with_its_vlan() {
+        let (url, task) = server(vec![
+            carried_vrf("vxlan-50100"),
+            carried_vrf("vxlan-50100"),
+            vlan("vlan-3000"),
+            interface("sys/inst-blue"),
+            none(),
+            local_vrf(),
+            local_vrf(),
+            none(),
+        ])
+        .await;
+        let driver = driver(&url);
+        assert_eq!(
+            operation(GetVrfOverlay::new(blue()))
+                .run(&driver)
+                .await
+                .unwrap(),
+            Some(wanted())
+        );
+        let remove = || RemoveVrfOverlay::new(blue());
+        assert_eq!(
+            operation(remove()).run(&driver).await.unwrap(),
+            Change::from_writes(1)
+        );
+        assert_eq!(
+            operation(remove()).run(&driver).await.unwrap(),
+            Change::Unchanged
+        );
+        assert_eq!(
+            operation(GetVrfOverlay::new(blue()))
+                .run(&driver)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            operation(remove()).run(&driver).await.unwrap(),
+            Change::Unchanged
+        );
+        let body = task.await.unwrap()[4].body.to_string();
+        for part in [
+            r#""encap":"unknown""#,
+            r#""rd":"unknown:unknown:0:0""#,
+            r#"{"id":"vlan3000","status":"deleted"}"#,
+            r#"{"status":"deleted","type":"l2vpn-evpn"}"#,
+        ] {
+            assert!(body.contains(part), "{part} is missing");
+        }
+    }
+
+    fn process(asn: &str) -> (u16, String) {
+        one("bgpInst", json!({"asn":asn}))
+    }
+
+    fn domain(map: &str, neighbour: bool) -> (u16, String) {
+        let leak = |source: &str| json!({"bgpInterLeakP":{"attributes":{"proto":source,"rtMap":map,"scope":"inter"}}});
+        let mut children = vec![json!({"bgpDomAf":{
+            "attributes":{"type":"ipv4-ucast","advertL2vpnEvpn":"enabled"},
+            "children":[leak("static"), leak("direct")]}})];
+        if neighbour {
+            children.push(json!({"bgpPeer":{"attributes":{"addr":"192.0.2.2"}}}));
+        }
+        objects(json!([{"bgpDom":{"attributes":{"name":"blue"},"children":children}}]))
+    }
+
+    #[tokio::test]
+    async fn an_instance_is_written_once_with_its_route_map() {
+        let (url, task) = server(vec![
+            process("65000"),
+            carried_vrf("vxlan-50100"),
+            none(),
+            none(),
+            process("65000"),
+            carried_vrf("vxlan-50100"),
+            domain("edge-all", true),
+            one("rtmapEntry", json!({"order":"10","action":"permit"})),
+        ])
+        .await;
+        let driver = driver(&url);
+        let ensure = || EnsureBgpVrf::new(instance());
+        assert_eq!(
+            operation(ensure()).run(&driver).await.unwrap(),
+            Change::from_writes(1)
+        );
+        assert_eq!(
+            operation(ensure()).run(&driver).await.unwrap(),
+            Change::Unchanged
+        );
+        let body = task.await.unwrap()[3].body.to_string();
+        for part in [
+            r#""advertL2vpnEvpn":"enabled""#,
+            r#""proto":"direct","rtMap":"edge-all""#,
+            r#""proto":"static","rtMap":"edge-all""#,
+            r#"{"action":"permit","order":"10"}"#,
+        ] {
+            assert!(body.contains(part), "{part} is missing");
+        }
+        // The process is the switch's own.
+        assert!(!body.contains(r#""asn":"65000""#));
+    }
+
+    #[tokio::test]
+    async fn an_instance_the_switch_cannot_have_is_refused_without_writing() {
+        for (responses, reason) in [
+            (vec![none()], "no BGP process"),
+            (vec![process("65001")], "another AS number"),
+            (vec![process("65000"), none()], "not defined"),
+            (vec![process("65000"), local_vrf()], "no overlay"),
+        ] {
+            let (url, task) = server(responses).await;
+            let error = operation(EnsureBgpVrf::new(instance()))
+                .run(&driver(&url))
+                .await
+                .unwrap_err();
+            assert_eq!(kind(&error), ErrorKind::Rejected);
+            let cause = std::error::Error::source(&error).unwrap().to_string();
+            assert!(cause.contains(reason), "{cause}");
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_instance_is_read_and_stays_while_it_has_neighbours() {
+        let (url, task) = server(vec![
+            domain("edge-all", false),
+            process("65000"),
+            domain("edge-all", true),
+            domain("edge-all", false),
+            none(),
+            none(),
+        ])
+        .await;
+        let driver = driver(&url);
+        assert_eq!(
+            operation(GetBgpVrf::new(blue()))
+                .run(&driver)
+                .await
+                .unwrap(),
+            Some(instance())
+        );
+        let remove = || RemoveBgpVrf::new(blue());
+        let error = operation(remove()).run(&driver).await.unwrap_err();
+        assert_eq!(kind(&error), ErrorKind::Rejected);
+        assert_eq!(
+            operation(remove()).run(&driver).await.unwrap(),
+            Change::from_writes(1)
+        );
+        assert_eq!(
+            operation(remove()).run(&driver).await.unwrap(),
+            Change::Unchanged
+        );
+        assert_eq!(
+            task.await.unwrap()[4].body,
+            json!({"bgpInst":{"children":[
+                {"bgpDom":{"attributes":{"name":"blue","status":"deleted"}}}]}})
+        );
     }
 }
