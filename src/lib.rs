@@ -9,6 +9,7 @@
 mod access;
 mod addressing;
 mod bgp;
+mod bgp_neighbor;
 mod client;
 mod connector;
 mod dme;
@@ -19,6 +20,7 @@ mod neutral;
 mod operation;
 mod overlay;
 pub mod policy;
+mod prefix_list;
 mod routing;
 mod session;
 mod switching;

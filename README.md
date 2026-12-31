@@ -34,12 +34,14 @@ can select at run time. The neutral operations map onto the switch like this:
 | `RemoveBandwidthPolicy` | Both maps removed; refused while attached |
 | `AttachBandwidthPolicy` / `DetachBandwidthPolicy`, interface scope | `P-in`/`P-out` attached to (detached from) the interface; another policy already attached is refused |
 | `SetInterfaceBandwidthLimit` / `RemoveInterfaceBandwidthLimit` | The per-interface throttle (`<prefix>-<interface>-in`/`-out`) |
-| `GetInterfaceState`, `GetBandwidthPolicy`, `GetInterfacePolicies`, `GetAccessList`, `GetVrf`, `GetVrfOverlay`, `GetBgpVrf`, `GetInterfaceAddresses`, `GetInterfaceLayer`, `GetVlan`, `GetSwitchPort` | Read back from the DME |
+| `GetInterfaceState`, `GetBandwidthPolicy`, `GetInterfacePolicies`, `GetAccessList`, `GetVrf`, `GetVrfOverlay`, `GetBgpVrf`, `GetBgpNeighbor`, `GetInterfaceAddresses`, `GetInterfaceLayer`, `GetVlan`, `GetSwitchPort` | Read back from the DME |
 | `EnsureAccessList` / `RemoveAccessList` (list `N`) | One ACL `N` per address family it uses, plus class map `N` when attached; written in one request per family, only when it differs. Removal refuses while a policy map uses `N` |
 | `AttachBandwidthPolicy` / `DetachBandwidthPolicy`, access-list scope `N` | Class `N`, policed at `P`'s rate, in the policy map `P-<interface>-in`/`-out`, which is attached to the interface; the map holds one class per list and is removed with its last class. Ensuring `P` keeps these rates in sync |
 | `EnsureVrf` / `RemoveVrf` (VRF `V`) | `l3Inst` `sys/inst-V` with `rtctrlDom` (route distinguisher) and, per address family, `rtctrlDomAf`/`rtctrlAfCtrl` holding the same import and export `rtctrlRttEntry` route targets; one request, only when it differs, deleting families and targets no longer wanted. The `default` and `management` VRFs are refused; removal is refused while an interface is a member (`nwRtVrfMbr`) |
 | `EnsureVrfOverlay` / `RemoveVrfOverlay` (VRF `V`) | The L3 VNI as `V`'s `encap`, EVPN route targets in each address family, `rd auto` when `V` has no route distinguisher, a transit VLAN mapped to the VNI with its interface in `V`, and the VNI on `nve1`; one request, only when something differs (two when the VNI changes). See [VRF overlays](#vrf-overlays) |
 | `EnsureBgpVrf` / `RemoveBgpVrf` (VRF `V`) | `bgpDom` `sys/bgp/inst/dom-V` redistributing connected and static routes in each address family through the route map `<prefix>-all`, which permits everything, is created with the first instance and stays; `advertise l2vpn evpn` when it uses the overlay. No BGP process, another AS number, a missing VRF, and removal while it has neighbours are refused without writing |
+| `EnsurePrefixList` / `RemovePrefixList` (list `L`) | `rtpfxRuleV4`/`rtpfxRuleV6` with one permitting `rtpfxEntry` per network; entries that stay keep their sequence number, and the rest changes in the same request. Removal is refused while a BGP neighbour uses `L` |
+| `EnsureBgpNeighbor` / `RemoveBgpNeighbor` | `bgpPeer` `peer-[address]` in `V`'s `bgpDom` with its incoming prefix list, limit (`maximum-prefix … restart`), `as-override` and password in one request. Sending only a default route is `default-originate` plus an outgoing prefix list, `<prefix>-default`, which is created with the first such neighbour and stays. No BGP process, the switch's own AS number, a missing instance, family or prefix list are refused without writing. See [BGP neighbours](#bgp-neighbours) |
 | `SetInterfaceVrf` | The interface's `nwRtVrfMbr` relation (`vrf member`), to `sys/inst-V` or `sys/inst-default`; a named VRF must exist. NX-OS removes the interface's layer-3 addresses when it changes VRF |
 | `EnsureInterfaceAddress` / `RemoveInterfaceAddress` | `ipv4Addr` (`type` `primary` or `secondary`) / `ipv6Addr` keyed by `addr` under the interface's `ipv4If`/`ipv6If` in the domain of the VRF it is a member of; one request, only when it differs. A new primary deletes the old primary in the same request, and a changed prefix length replaces the address. A switch port (`layer` `Layer2`), a secondary without a primary, and removing the primary while secondaries remain are refused without writing |
 | `SetInterfaceAddresses` | Reads both families in the interface's VRF and sends at most one request per family: deletions of the addresses not in the set, then the missing ones, primary first. A non-empty set on a switch port is refused without writing; an empty set only deletes |
@@ -80,6 +82,21 @@ NX-OS applies an overlay in the background: the VNI comes up some seconds after
 the operation returns. It also holds the name of a deleted VRF for up to a
 minute (`Delete Holddown` in `show vrf`). A VRF created again in that time is
 accepted, stays down, and comes up by itself when the hold ends.
+
+### BGP neighbours
+
+- **Limit.** NX-OS counts the routes the prefix list accepts. Above the maximum
+  it closes the session (`limit_exceeded`) and opens it after the restart time,
+  again and again while the neighbour still announces too many.
+- **Password.** The switch returns only an encoded form. The driver writes the
+  wanted password and compares that form before and after; it reports a change
+  only when it differs. Writing the same password does not disturb the session;
+  a different one, or none, resets it.
+- **What keeps the session.** Changes of the description, the limit and the
+  prefix list's entries.
+- **Description.** NX-OS keeps 80 characters; the driver cuts longer ones.
+- `GetBgpNeighbor` answers `settings: None` for a neighbour configured in a way
+  the neutral settings cannot express, such as one without a prefix list.
 
 ## Operational eDSL
 

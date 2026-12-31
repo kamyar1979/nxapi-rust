@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
 
-const SYSTEM_PATH: &str = "/api/mo/sys.json";
-const PROCESS_PATH: &str = "/api/mo/sys/bgp/inst.json";
+pub(crate) const SYSTEM_PATH: &str = "/api/mo/sys.json";
+pub(crate) const PROCESS_PATH: &str = "/api/mo/sys/bgp/inst.json";
 /// Route sources an instance announces.
 const SOURCES: [&str; 2] = ["direct", "static"];
 
@@ -33,7 +33,7 @@ fn rejected(message: &'static str) -> DriverError {
 }
 
 /// An AS number in plain (`65536`) or dotted (`1.0`) notation.
-fn parse_asn(text: &str) -> Option<Asn> {
+pub(crate) fn parse_asn(text: &str) -> Option<Asn> {
     let number = match text.split_once('.') {
         Some((high, low)) => {
             (u32::from(high.parse::<u16>().ok()?) << 16) | u32::from(low.parse::<u16>().ok()?)
@@ -53,9 +53,15 @@ struct ObservedFamily {
 
 /// An instance as the DME holds it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct ObservedBgp {
+pub(crate) struct ObservedBgp {
     families: BTreeMap<AddressFamily, ObservedFamily>,
     neighbours: bool,
+}
+
+impl ObservedBgp {
+    pub(crate) fn has_family(&self, family: AddressFamily) -> bool {
+        self.families.contains_key(&family)
+    }
 }
 
 fn parse_instance(domain: &Value) -> ObservedBgp {
@@ -144,7 +150,7 @@ impl Client {
     }
 
     /// The AS number of the switch's BGP process, when it runs one.
-    async fn process_asn(&self) -> Result<Option<Asn>, Error> {
+    pub(crate) async fn process_asn(&self) -> Result<Option<Asn>, Error> {
         match self.object(PROCESS_PATH, "bgpInst").await? {
             Some(process) => match attribute(&process, "asn") {
                 None | Some("" | "none" | "0") => Ok(None),
@@ -156,7 +162,7 @@ impl Client {
         }
     }
 
-    async fn read_instance(&self, name: &VrfName) -> Result<Option<ObservedBgp>, Error> {
+    pub(crate) async fn read_instance(&self, name: &VrfName) -> Result<Option<ObservedBgp>, Error> {
         let path = format!(
             "/api/mo/sys/bgp/inst/dom-{}.json?rsp-subtree=full&rsp-prop-include=config-only",
             name.as_str()

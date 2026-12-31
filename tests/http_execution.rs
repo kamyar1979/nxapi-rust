@@ -3280,3 +3280,393 @@ mod overlay {
         );
     }
 }
+
+mod bgp_neighbor {
+    use super::*;
+    use network_device::{
+        AddressFamily, Asn, BgpAdvertisement, BgpNeighbor, BgpPassword, BgpSessionState,
+        EnsureBgpNeighbor, EnsurePrefixList, GetBgpNeighbor, PrefixLimit, PrefixList,
+        PrefixListName, PrefixMatch, RemoveBgpNeighbor, RemovePrefixList, VrfName,
+    };
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    const PEER: &str = "192.0.2.2";
+
+    fn vrf() -> VrfName {
+        VrfName::new("blue").unwrap()
+    }
+
+    fn list_name() -> PrefixListName {
+        PrefixListName::new("blue_hq").unwrap()
+    }
+
+    fn wanted() -> BgpNeighbor {
+        BgpNeighbor::new(
+            vrf(),
+            PEER.parse().unwrap(),
+            Asn::new(64512).unwrap(),
+            list_name(),
+            PrefixLimit::new(NonZeroU32::new(5).unwrap(), NonZeroU16::new(30).unwrap()),
+        )
+        .description("Head quarters")
+    }
+
+    fn list() -> PrefixList {
+        PrefixList::new(
+            list_name(),
+            [PrefixMatch::new("10.20.0.0/16".parse().unwrap(), 24).unwrap()],
+        )
+        .unwrap()
+    }
+
+    fn driver(origin: &str) -> Client {
+        let mut driver = client_builder(origin).build().unwrap();
+        driver.set_session_cookie("APIC-cookie=test").unwrap();
+        driver
+    }
+
+    fn objects(items: Value) -> (u16, String) {
+        (200, json!({"imdata":items}).to_string())
+    }
+
+    fn none() -> (u16, String) {
+        objects(json!([]))
+    }
+
+    fn process(asn: &str) -> (u16, String) {
+        objects(json!([{"bgpInst":{"attributes":{"asn":asn}}}]))
+    }
+
+    fn instance(family: &str) -> (u16, String) {
+        objects(json!([{"bgpDom":{"attributes":{"name":"blue"},"children":[
+            {"bgpDomAf":{"attributes":{"type":family}}}]}}]))
+    }
+
+    fn stored_list(network: &str) -> (u16, String) {
+        objects(
+            json!([{"rtpfxRuleV4":{"attributes":{"name":"blue_hq"},"children":[
+            {"rtpfxEntry":{"attributes":{"order":"5","action":"permit","pfx":network,
+                "criteria":"inexact","fromPfxLen":"0","toPfxLen":"24"}}}]}}]),
+        )
+    }
+
+    /// The reads that precede looking at the neighbour itself.
+    fn checks() -> Vec<(u16, String)> {
+        vec![
+            process("65000"),
+            instance("ipv4-ucast"),
+            stored_list("10.20.0.0/16"),
+        ]
+    }
+
+    fn after_checks(rest: Vec<(u16, String)>) -> Vec<(u16, String)> {
+        checks().into_iter().chain(rest).collect()
+    }
+
+    fn peer(password: &str, limit: &str, state: Value) -> (u16, String) {
+        objects(json!([{"bgpPeer":{"attributes":{"addr":PEER,"asn":"64512",
+            "name":"Head quarters","adminSt":"enabled","password":password,
+            "passwdType":if password.is_empty() { "LINE" } else { "3" }},"children":[
+            {"bgpPeerAf":{"attributes":{"type":"ipv4-ucast","asOverride":"disabled",
+                "defOrg":"disabled"},"children":[
+                {"bgpPfxCtrlP":{"attributes":{"direction":"in","list":"blue_hq"}}},
+                {"bgpMaxPfxP":{"attributes":{"maxPfx":limit,"action":"restart",
+                    "restartTime":"30"}}}]}},
+            {"bgpPeerEntry":{"attributes":state,"children":[
+                {"bgpPeerAfEntry":{"attributes":{"type":"ipv4-ucast","acceptedPaths":"3"}}}]}}
+        ]}}]))
+    }
+
+    fn established() -> Value {
+        json!({"operSt":"established","shutStQual":"unspecified"})
+    }
+
+    fn protected() -> EnsureBgpNeighbor {
+        EnsureBgpNeighbor::new(wanted()).password(BgpPassword::new("Secret-1").unwrap())
+    }
+
+    fn cause(error: &nxapi::DriverError) -> String {
+        std::error::Error::source(error).unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_neighbour_its_filter_limit_and_password_go_in_one_write() {
+        let (url, task) = server(after_checks(vec![none(), none()])).await;
+        assert_eq!(
+            operation(protected()).run(&driver(&url)).await.unwrap(),
+            Change::from_writes(1)
+        );
+        let requests = task.await.unwrap();
+        let write = requests.last().unwrap();
+        assert!(write.head.starts_with("POST /api/mo/sys.json "));
+        assert_eq!(
+            write.body,
+            json!({"topSystem":{"children":[{"bgpEntity":{"children":[{"bgpInst":{"children":[
+                {"bgpDom":{"attributes":{"name":"blue"},"children":[
+                {"bgpPeer":{"attributes":{"addr":PEER,"asn":"64512","name":"Head quarters",
+                    "adminSt":"enabled","passwdType":"0","password":"Secret-1"},"children":[
+                    {"bgpPeerAf":{"attributes":{"type":"ipv4-ucast","asOverride":"disabled",
+                        "defOrg":"disabled"},"children":[
+                        {"bgpPfxCtrlP":{"attributes":{"direction":"in","list":"blue_hq"}}},
+                        {"bgpMaxPfxP":{"attributes":{"maxPfx":"5","action":"restart",
+                            "restartTime":"30"}}}]}}]}}]}}]}}]}}]}})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_neighbour_that_matches_is_left_alone() {
+        let (url, task) = server(after_checks(vec![peer("", "5", established())])).await;
+        assert_eq!(
+            operation(EnsureBgpNeighbor::new(wanted()))
+                .run(&driver(&url))
+                .await
+                .unwrap(),
+            Change::Unchanged
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_password_is_compared_by_its_encoded_form() {
+        for (encoded, change) in [
+            ("encoded-1", Change::Unchanged),
+            ("encoded-2", Change::from_writes(1)),
+        ] {
+            let (url, task) = server(after_checks(vec![
+                peer("encoded-1", "5", established()),
+                none(),
+                peer(encoded, "5", established()),
+            ]))
+            .await;
+            assert_eq!(
+                operation(protected()).run(&driver(&url)).await.unwrap(),
+                change
+            );
+            assert_eq!(
+                task.await.unwrap()[4].body,
+                json!({"bgpInst":{"children":[{"bgpDom":{"attributes":{"name":"blue"},
+                    "children":[{"bgpPeer":{"attributes":{"addr":PEER,"passwdType":"0",
+                        "password":"Secret-1"},"children":[]}}]}}]}})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_no_longer_wanted_is_removed() {
+        let (url, task) = server(after_checks(vec![
+            peer("encoded-1", "5", established()),
+            none(),
+        ]))
+        .await;
+        assert_eq!(
+            operation(EnsureBgpNeighbor::new(wanted()))
+                .run(&driver(&url))
+                .await
+                .unwrap(),
+            Change::from_writes(1)
+        );
+        let body = task.await.unwrap()[4].body.to_string();
+        assert!(body.contains(r#""passwdType":"0","password":"""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn sending_only_a_default_route_brings_its_shared_list() {
+        let (url, task) = server(after_checks(vec![
+            none(),
+            peer("", "5", established()),
+            none(),
+        ]))
+        .await;
+        operation(EnsureBgpNeighbor::new(
+            wanted()
+                .advertise(BgpAdvertisement::DefaultRoute)
+                .as_override(true),
+        ))
+        .run(&driver(&url))
+        .await
+        .unwrap();
+        let body = task.await.unwrap()[5].body.to_string();
+        for part in [
+            r#""name":"edge-default""#,
+            r#"{"action":"permit","criteria":"exact","order":"5","pfx":"0.0.0.0/0"}"#,
+            r#""asOverride":"enabled","defOrg":"enabled""#,
+            r#"{"direction":"out","list":"edge-default"}"#,
+        ] {
+            assert!(body.contains(part), "{part} is missing");
+        }
+    }
+
+    #[tokio::test]
+    async fn sending_the_routes_again_drops_the_outgoing_filter() {
+        let (url, task) = server(after_checks(vec![peer("", "6", established()), none()])).await;
+        operation(EnsureBgpNeighbor::new(wanted()))
+            .run(&driver(&url))
+            .await
+            .unwrap();
+        let body = task.await.unwrap()[4].body.to_string();
+        assert!(
+            body.contains(r#"{"direction":"out","status":"deleted"}"#),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_neighbour_that_could_not_work_is_refused_without_writing() {
+        let empty_list = || objects(json!([{"rtpfxRuleV4":{"attributes":{"name":"blue_hq"}}}]));
+        for (responses, reason) in [
+            (vec![none()], "no BGP process"),
+            (vec![process("64512")], "own AS number"),
+            (vec![process("65000"), none()], "no BGP instance"),
+            (
+                vec![process("65000"), instance("ipv6-ucast")],
+                "address family",
+            ),
+            (
+                vec![process("65000"), instance("ipv4-ucast"), none()],
+                "prefix list is not defined",
+            ),
+            (
+                vec![process("65000"), instance("ipv4-ucast"), empty_list()],
+                "prefix list is not defined",
+            ),
+        ] {
+            let (url, task) = server(responses).await;
+            let error = operation(protected()).run(&driver(&url)).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Rejected);
+            assert!(cause(&error).contains(reason), "{}", cause(&error));
+            assert!(!format!("{error:?} {error}").contains("Secret-1"));
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_does_not_show_the_password() {
+        let refused = json!({"imdata":[{"error":{"attributes":
+            {"code":"1","text":"password Secret-1 is not accepted"}}}]});
+        let (url, task) = server(after_checks(vec![none(), (200, refused.to_string())])).await;
+        let error = operation(protected()).run(&driver(&url)).await.unwrap_err();
+        assert!(!format!("{error:?} {error} {}", cause(&error)).contains("Secret-1"));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_neighbour_reads_back_with_its_session() {
+        let closed = json!({"operSt":"shut","shutStQual":"exceeded-pfxlimit"});
+        let (url, task) = server(vec![
+            peer("encoded-1", "5", established()),
+            peer("", "5", closed),
+            peer("", "5", json!({"operSt":"shut","shutStQual":"admin"})),
+            none(),
+        ])
+        .await;
+        let driver = driver(&url);
+        let read = || operation(GetBgpNeighbor::new(vrf(), PEER.parse().unwrap()));
+        let state = read().run(&driver).await.unwrap().unwrap();
+        assert_eq!(state.settings, Some(wanted()));
+        assert!(state.password_protected);
+        assert_eq!(state.session, BgpSessionState::Established);
+        assert_eq!(state.accepted_prefixes, Some(3));
+        let state = read().run(&driver).await.unwrap().unwrap();
+        assert!(!state.password_protected);
+        assert_eq!(state.session, BgpSessionState::LimitExceeded);
+        assert_eq!(state.accepted_prefixes, None);
+        let state = read().run(&driver).await.unwrap().unwrap();
+        assert_eq!(state.session, BgpSessionState::Idle);
+        assert_eq!(read().run(&driver).await.unwrap(), None);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_neighbour_is_removed_once() {
+        let (url, task) = server(vec![peer("", "5", established()), none(), none()]).await;
+        let driver = driver(&url);
+        let remove = || RemoveBgpNeighbor::new(vrf(), PEER.parse().unwrap());
+        assert_eq!(
+            operation(remove()).run(&driver).await.unwrap(),
+            Change::from_writes(1)
+        );
+        assert_eq!(
+            operation(remove()).run(&driver).await.unwrap(),
+            Change::Unchanged
+        );
+        let body = task.await.unwrap()[1].body.to_string();
+        assert!(body.contains(r#"{"addr":"192.0.2.2","status":"deleted"}"#));
+    }
+
+    #[tokio::test]
+    async fn a_prefix_list_is_written_only_when_it_differs() {
+        let (url, task) = server(vec![
+            none(),
+            none(),
+            stored_list("10.20.0.0/16"),
+            stored_list("10.21.0.0/16"),
+            none(),
+        ])
+        .await;
+        let driver = driver(&url);
+        for change in [
+            Change::from_writes(1),
+            Change::Unchanged,
+            Change::from_writes(1),
+        ] {
+            assert_eq!(
+                operation(EnsurePrefixList::new(list()))
+                    .run(&driver)
+                    .await
+                    .unwrap(),
+                change
+            );
+        }
+        let requests = task.await.unwrap();
+        assert!(
+            requests[0]
+                .head
+                .contains("/sys/rpm/pfxlistv4-[blue_hq].json")
+        );
+        assert_eq!(
+            requests[1].body,
+            json!({"rpmEntity":{"children":[{"rtpfxRuleV4":{"attributes":{"name":"blue_hq"},
+                "children":[{"rtpfxEntry":{"attributes":{"order":"5","action":"permit",
+                    "pfx":"10.20.0.0/16","criteria":"inexact","toPfxLen":"24"}}}]}}]}})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prefix_list_stays_while_a_neighbour_uses_it() {
+        let user = |family: &str| {
+            objects(
+                json!([{"bgpPfxCtrlP":{"attributes":{"direction":"in","list":"blue_hq",
+                "dn":format!("sys/bgp/inst/dom-blue/peer-[{PEER}]/af-[{family}]/pfxctrl-[in]")}}}]),
+            )
+        };
+        let (url, task) = server(vec![
+            stored_list("10.20.0.0/16"),
+            user("ipv4-ucast"),
+            // Another family's list may have the same name.
+            stored_list("10.20.0.0/16"),
+            user("ipv6-ucast"),
+            none(),
+            none(),
+        ])
+        .await;
+        let driver = driver(&url);
+        let remove = || RemovePrefixList::new(list_name(), AddressFamily::Ipv4);
+        let error = operation(remove()).run(&driver).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Rejected);
+        assert_eq!(
+            operation(remove()).run(&driver).await.unwrap(),
+            Change::from_writes(1)
+        );
+        assert_eq!(
+            operation(remove()).run(&driver).await.unwrap(),
+            Change::Unchanged
+        );
+        let shared = PrefixListName::new("edge-default").unwrap();
+        let error = operation(RemovePrefixList::new(shared, AddressFamily::Ipv4))
+            .run(&driver)
+            .await
+            .unwrap_err();
+        assert!(cause(&error).contains("belongs to the driver"));
+        task.await.unwrap();
+    }
+}
